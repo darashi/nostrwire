@@ -1,0 +1,16 @@
+[package]
+name = "nostrwire"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+
+[dependencies]
+
+[[bench]]
+name = "relay_paths"
+harness = false
+
+[[example]]
+name = "relay"
+test = true

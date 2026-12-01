@@ -1,0 +1,43 @@
+//! Sans-I/O Nostr over WebSocket for both ends of a connection, using only
+//! `core` and `alloc`.
+//!
+//! A relay passes bytes read from a client socket to
+//! [`relay::Connection::receive`] and handles each [`ClientMessage`]. A client
+//! writes [`client::Connection::request`], passes bytes read from the relay
+//! socket to [`client::Connection::receive`] and handles each
+//! [`RelayMessage`]. Each side encodes outgoing messages with `to_frame` and
+//! its connection's [`websocket::Encoder`]. The application owns the socket
+//! and performs all I/O.
+#![no_std]
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+extern crate alloc;
+#[cfg(test)]
+extern crate std;
+
+pub mod client;
+mod crypto;
+mod deflate;
+mod error;
+pub mod hex;
+mod json;
+mod protocol;
+pub mod relay;
+pub mod websocket;
+
+// What the standard library prelude would otherwise provide.
+mod prelude {
+    pub(crate) use alloc::borrow::ToOwned;
+    pub(crate) use alloc::boxed::Box;
+    pub(crate) use alloc::string::{String, ToString};
+    pub(crate) use alloc::vec::Vec;
+    pub(crate) use alloc::{format, vec};
+}
+
+pub use error::ParseError;
+pub use protocol::{ClientMessage, Event, Filter, RelayMessage};
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeExamples;

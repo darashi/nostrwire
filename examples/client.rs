@@ -1,0 +1,101 @@
+//! A Nostr client that publishes a note, reads recent notes and closes.
+use nostrwire::client::{Connection, Received};
+use nostrwire::{ClientMessage, Filter, RelayMessage};
+use std::hash::{BuildHasher, RandomState};
+use std::io::{self, Read, Write};
+use std::net::TcpStream;
+use std::time::SystemTime;
+
+// The seed must be secret and unpredictable. `RandomState` draws its keys
+// from the operating system on desktop platforms, which is enough for this
+// example. A production client should use the system random number
+// generator directly, and on wasm32-unknown-unknown, where `RandomState` keys
+// are fixed, a source such as `crypto.getRandomValues`.
+fn seed() -> [u8; 32] {
+    let mut seed = [0; 32];
+    for (i, chunk) in seed.chunks_mut(8).enumerate() {
+        let hash = RandomState::new().hash_one((i, SystemTime::now(), std::process::id()));
+        chunk.copy_from_slice(&hash.to_le_bytes());
+    }
+    seed
+}
+
+fn main() -> io::Result<()> {
+    let url = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "ws://127.0.0.1:8080/".into());
+    if !url.starts_with("ws://") {
+        return Err(io::Error::other("this example supports only ws:// URLs"));
+    }
+    let mut connection = Connection::new(&url, seed())
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?
+        .with_deflate();
+    let (host, port) = connection.address().expect("built from a URL");
+    let mut socket = TcpStream::connect((host, port))?;
+    socket.write_all(&connection.request())?;
+
+    let line = include_str!("../tests/data/events.jsonl")
+        .lines()
+        .next()
+        .unwrap();
+    let Ok(ClientMessage::Event(note)) = ClientMessage::parse(line) else {
+        unreachable!("the fixture is a signed EVENT");
+    };
+    let mut buffer = [0; 8192];
+    loop {
+        let size = match socket.read(&mut buffer) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if size == 0 {
+            eprintln!("The relay closed the socket.");
+            return Ok(());
+        }
+        let mut input = &buffer[..size];
+        while let Some(received) = connection.receive(&mut input) {
+            match received {
+                Received::Opened { .. } => {
+                    let compressed = connection.encoder().compresses();
+                    eprintln!("Connected to {url} (compression: {compressed})");
+                    let publish = ClientMessage::Event(note.clone());
+                    socket.write_all(&publish.to_frame(connection.encoder()))?;
+                }
+                Received::Message(message) => {
+                    println!("{}", message.to_json());
+                    match message {
+                        RelayMessage::Ok { id, .. } if id == note.id => {
+                            let mut notes = Filter::default();
+                            notes.kinds = Some([1].into());
+                            notes.limit = Some(10);
+                            let req = ClientMessage::req("notes", [notes]);
+                            socket.write_all(&req.to_frame(connection.encoder()))?;
+                        }
+                        RelayMessage::Eose { subscription, .. } if subscription == "notes" => {
+                            // Keep reading until the relay answers the Close.
+                            let close = connection.close(1000, "").expect("the connection is open");
+                            socket.write_all(&close)?;
+                        }
+                        _ => {}
+                    }
+                }
+                Received::Invalid(error) => eprintln!("Invalid relay message: {error}"),
+                Received::Write(bytes) => socket.write_all(&bytes)?,
+                Received::WriteAndClose(bytes) => {
+                    socket.write_all(&bytes)?;
+                    eprintln!("Closed.");
+                    return Ok(());
+                }
+                Received::Refused { status, .. } => {
+                    return Err(io::Error::other(format!(
+                        "the relay answered HTTP {status}"
+                    )));
+                }
+                Received::Failed { error, bytes } => {
+                    socket.write_all(&bytes)?;
+                    return Err(io::Error::other(error));
+                }
+                _ => {}
+            }
+        }
+    }
+}

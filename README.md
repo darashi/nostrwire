@@ -1,0 +1,183 @@
+# nostrwire
+
+nostrwire is a Sans-I/O library that converts between socket bytes and Nostr messages, for relays and for clients, using only `core` and `alloc`. The application owns the socket. A relay manages subscriptions and stores and distributes events. A client decides what to publish and request.
+
+Both roles work the same way. Create one connection per socket. Pass bytes read from the socket as a slice (`&[u8]`) to `connection.receive(&mut input)`. The connection handles the HTTP upgrade and reassembles WebSocket frames into Nostr messages. Each call returns at most one result and advances `input` past the consumed bytes. Handle the result, then call again with the remaining slice until the method returns `None`. The connection keeps partial headers and frames between reads.
+
+To send, call `to_frame(encoder)` on a message to get a complete WebSocket text frame, where `encoder` comes from `connection.encoder()`. The encoder is `Copy`, so a writer thread can keep its own.
+
+## Relay
+
+### Receive from a client
+
+Create one `nostrwire::relay::Connection::default()` per client socket.
+
+| `nostrwire::relay::Received` | Application action |
+| --- | --- |
+| `Message(message)` | Handle the decoded `ClientMessage`, including authentication, count, and reconciliation requests. |
+| `Invalid(reply)` | The Nostr message was malformed. Write `reply.to_frame(connection.encoder())` to send the error response. |
+| `Opened { response, headers, path }` | Write the HTTP upgrade response, then continue. The headers include proxy fields such as `x-forwarded-for`. From now on, encode outgoing messages with `connection.encoder()`. |
+| `HttpGet { headers, path, default_response }` | For an ordinary GET, such as a NIP-11 request with `Accept: application/nostr+json`, write the default response or choose an HTTP response using the headers, then close the socket. |
+| `Write(bytes)` | Write these bytes (a Pong), then continue. |
+| `WriteAndClose(bytes)` | Write these bytes (an HTTP error or the echo of the client's Close), then close the socket. The bytes are empty when the client answers a Close you sent. |
+| `Failed { error, bytes }` | The client broke the WebSocket protocol. Write the Close frame in `bytes`, which carries `error.code`, then close the socket. The bytes are empty when you already sent a Close. |
+
+At EOF, call `connection.receive_eof()`. Write any bytes it returns before closing the socket. It returns bytes only for a partial HTTP request.
+
+### Send to a client
+
+Call `to_frame(encoder)` on a `RelayMessage`. The encoder compresses the frame when the client agreed to permessage-deflate. Constructors such as `RelayMessage::ok`, `eose`, `closed`, `notice`, `count` and `event` leave the optional fields empty.
+
+```rust
+use std::io::{self, Write};
+use nostrwire::{RelayMessage, websocket::Encoder};
+
+fn send_eose(socket: &mut impl Write, encoder: Encoder, subscription: &str) -> io::Result<()> {
+    socket.write_all(&RelayMessage::eose(subscription).to_frame(encoder))
+}
+```
+
+Each message is compressed on its own and relay frames are not masked, so connections with equal relay encoders get identical frames and a broadcast can be encoded once per distinct encoder.
+
+To end a connection, write `connection.close(code, reason)?` and keep reading until `WriteAndClose` arrives. `connection.ping(payload)?` encodes a keepalive Ping.
+
+### Configure the endpoint
+
+Each setting must be made before the first input.
+
+```rust
+use nostrwire::{relay, websocket};
+
+let mut limits = websocket::Limits::default();
+limits.max_message_bytes = 512 * 1024;
+let connection = relay::Connection::default()
+    .with_limits(limits)
+    .with_path("/nostr")
+    .with_deflate();
+```
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `with_limits` | 16 KiB of HTTP request headers, 1 MiB per incoming message | Larger requests get 400, and larger messages close the connection with 1009. With compression, the message limit applies to the decompressed size. |
+| `with_path` | `/` | Accept the upgrade and ordinary GETs at this path, ignoring any query. Other paths get 404. |
+| `with_any_path` | | Accept every path that starts with `/`. Route or reject by the `path` in `Opened` or `HttpGet`. |
+| `with_deflate` | Off | Accept a permessage-deflate (RFC 7692) offer. Compressed incoming messages are decompressed transparently, and `connection.encoder()` compresses outgoing frames without referring to earlier messages. |
+
+When the application handles the HTTP upgrade itself, use `relay::Connection::upgraded()` instead. That connection does not use compression.
+
+## Client
+
+### Connect to a relay
+
+Create one `nostrwire::client::Connection::new(url, seed)?` per relay socket. The URL uses `ws://` or `wss://`. Connect a socket to `connection.address()`, which defaults to port 80 or 443, write `connection.request()`, then pass what the relay sends to `receive`. The application handles TLS for `wss://`.
+
+The `seed` is 32 secret random bytes, fresh for each connection. A client must mask every frame it sends with a key the network cannot predict (RFC 6455 section 10.3), and the connection derives the `Sec-WebSocket-Key` and every mask from the seed. nostrwire does not draw randomness itself because `core` and `alloc` have no source of it. Take the seed from the operating system's random number generator, or from `crypto.getRandomValues` in a browser.
+
+### Receive from a relay
+
+| `nostrwire::client::Received` | Application action |
+| --- | --- |
+| `Message(message)` | Handle the decoded `RelayMessage`. Call `Event::verify` on events from relays you do not trust. |
+| `Invalid(error)` | The relay sent a malformed or unknown message. The `ParseError` names the problem. The connection stays open. |
+| `Opened { headers }` | The relay accepted the upgrade. From now on, encode outgoing messages with `connection.encoder()`. |
+| `Refused { status, headers }` | The relay answered with another HTTP status, such as 404 or a redirect with a `location` header. Close the socket. |
+| `Write(bytes)` | Write these bytes (a Pong), then continue. |
+| `WriteAndClose(bytes)` | Write these bytes (the echo of the relay's Close), then close the socket. The bytes are empty when the relay answers a Close you sent. |
+| `Failed { error, bytes }` | The relay broke the WebSocket protocol. Write `bytes`, then close the socket. The bytes are empty when you already sent a Close. For an invalid upgrade response, such as a wrong `Sec-WebSocket-Accept` or an extension the client did not offer, `bytes` is empty and `error.code` is 1002. |
+
+Frames that arrive in the same read as the upgrade response are kept and decoded.
+
+### Send to a relay
+
+Call `to_frame(encoder)` on a `ClientMessage`. The frame is masked, and compressed when the relay agreed to permessage-deflate. `ClientMessage::req`, `count` and `close` build the common requests, and `Filter::default()` with its fields set builds a filter.
+
+```rust
+use nostrwire::{ClientMessage, Filter, client};
+
+let mut connection = client::Connection::new("wss://relay.example/", [7; 32]).unwrap();
+let mut notes = Filter::default();
+notes.kinds = Some([1].into());
+notes.limit = Some(10);
+let req = ClientMessage::req("notes", [notes]);
+assert_eq!(req.to_json(), r#"["REQ","notes",{"kinds":[1],"limit":10}]"#);
+let frame = req.to_frame(connection.encoder());
+assert_eq!(frame[1] & 0x80, 0x80); // masked
+assert!(connection.close(1000, "").is_err()); // not open yet
+```
+
+To end a connection, write `connection.close(1000, "")?` and keep reading until `WriteAndClose` arrives. `connection.ping(payload)?` encodes a keepalive Ping.
+
+### Configure the client
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `with_limits` | 16 KiB of HTTP response headers, 1 MiB per incoming message | A longer response fails the upgrade, and larger messages close the connection with 1009. With compression, the message limit applies to the decompressed size. |
+| `with_deflate` | Off | Offer permessage-deflate with `client_max_window_bits`. When the relay agrees, incoming messages are decompressed transparently and outgoing frames are compressed. |
+
+When the application performs the HTTP upgrade itself, use `client::Connection::upgraded(seed)`. Its `request()` is empty and it does not use compression.
+
+## Messages without a WebSocket
+
+When using a WebSocket implementation that handles text messages, use the JSON functions directly. A relay uses `ClientMessage::parse` and `RelayMessage::to_json`. A client uses `ClientMessage::to_json` and `RelayMessage::parse`. Parsing checks the message structure. Use `Event::verify` to verify the event ID and BIP-340 signature. `Event::from_json` returns a `ParseError` whose variants name the problem and whose text fits after an `invalid: ` prefix.
+
+## Match events and IDs
+
+`Filter::matches(&event)` checks the NIP-01 conditions: IDs, authors, kinds, `since`, `until` and single-letter tags. It ignores `limit`, which applies to the initial query, and `search`, whose meaning NIP-50 leaves to the relay. A `REQ` matches an event when any of its filters does. `Filter::to_json` encodes a filter with tag conditions as `"#t":[...]`.
+
+`nostrwire::hex::encode` and `nostrwire::hex::decode::<32>` convert IDs, public keys and signatures to and from the lowercase hex that NIP-01 requires.
+
+## Protocol extensions
+
+| NIP | Client to relay | Relay to client |
+| --- | --- | --- |
+| [42 — Authentication](https://github.com/nostr-protocol/nips/blob/master/42.md) | `ClientMessage::Auth` carries a kind-22242 event. | `RelayMessage::Auth` carries the challenge. The relay acknowledges the signed response with `Ok`. |
+| [45 — Counting](https://github.com/nostr-protocol/nips/blob/master/45.md) | `ClientMessage::Count` carries the request ID and filters. The relay counts the union of the matches. | `RelayMessage::Count` carries the count and optional estimate flag and HyperLogLog registers. `Closed` refuses a count. |
+| [50 — Search](https://github.com/nostr-protocol/nips/blob/master/50.md) | `Filter::search` contains the query string, including any `key:value` terms. | Matching events arrive through the subscription. |
+| [67 — EOSE hints](https://github.com/nostr-protocol/nips/blob/master/67.md) | | `RelayMessage::Eose { hints: Some(..) }` carries a list such as `["more"]`, and `None` when the relay omitted it. A relay sends the authentication challenge before an `auth` hint. |
+| [77 — Negentropy](https://github.com/nostr-protocol/nips/blob/master/77.md) | `NegOpen`, `NegMsg`, and `NegClose` identify a reconciliation session. The codec carries the payload as bytes, including the protocol version. | `NegMsg` carries the bytes from the reconciliation engine. `NegErr` ends the session with a reason and an optional record limit. |
+
+For authentication, a relay keeps the challenge on the connection that issued it. Before accepting an `Auth` event, it calls `Event::verify` and checks the timestamp, challenge tag, and relay URL. It records each authenticated public key on that connection and keeps authentication events out of subscriptions.
+
+Applications that provide Negentropy reconciliation manage sessions separately from ordinary subscriptions, even when the IDs are identical. Other NIPs that define event kinds or tags use the existing `Event` type.
+
+## Run the examples
+
+```sh
+cargo run --offline --release --example relay
+```
+
+The relay listens on `ws://127.0.0.1:8080/`. It accepts permessage-deflate, verifies the event ID and signature of each published note, stores it in memory, and replies with `OK`. To listen on another address, append `-- <IP>:<PORT>` to the command.
+
+In another terminal, run the client against it.
+
+```sh
+cargo run --offline --release --example client
+```
+
+The client offers permessage-deflate, publishes a signed note, and prints each relay message as JSON as it arrives, starting with the `OK`. It then sends this request for the ten most recent notes, prints the stored events and `["EOSE","notes"]`, closes the connection with 1000 and waits for the relay's Close. Malformed relay messages are printed as errors without ending the connection. To connect to another relay, append `-- ws://<HOST>:<PORT>/`. The example does not support `wss://`. [Client source](examples/client.rs)
+
+```json
+["REQ","notes",{"kinds":[1],"limit":10}]
+```
+
+The relay sends matching stored events as `EVENT` messages, then `["EOSE","notes"]`, even if the history is empty. New matching notes from any connection arrive on the same subscription until the client sends `["CLOSE","notes"]`.
+
+For example, `["COUNT","rust-notes",{"kinds":[1],"search":"rust"}]` counts stored notes whose content contains “rust”. The relay example matches every search term as a case-insensitive substring and ignores `key:value` extensions. It counts each matching event once across all filters and applies `limit` only to initial `REQ` results. It runs as an open relay and declines authentication and reconciliation requests.
+
+The relay example keeps the latest version of replaceable and addressable events. Ephemeral events go directly to live subscribers. All history is cleared when the process exits. [Relay source](examples/relay.rs)
+
+## Run the tests
+
+```sh
+cargo test --offline
+```
+
+The message tests use events signed by an independent implementation. The signature tests use the official test vectors. The WebSocket tests use the RFC 6455 handshake and masking examples, and the compression tests use the RFC 7692 examples and messages compressed by zlib. The client and relay are also tested against each other. All fixtures are included in the repository. [BIP-340 test vectors](https://github.com/bitcoin/bips/blob/master/bip-0340/test-vectors.csv)
+
+Run `cargo bench --offline --bench relay_paths` to measure event verification, JSON parsing, relay message encoding, WebSocket frame decoding, and compression. Each result is the median of five timed batches, in nanoseconds per operation. To compare revisions, use the same inputs, Rust toolchain, and build flags for both runs.
+
+The protocol specifications are [NIP-01](https://github.com/nostr-protocol/nips/blob/master/01.md), [BIP-340](https://github.com/bitcoin/bips/blob/master/bip-0340.mediawiki), [RFC 6455](https://www.rfc-editor.org/rfc/rfc6455), [RFC 7692](https://www.rfc-editor.org/rfc/rfc7692), and [RFC 1951](https://www.rfc-editor.org/rfc/rfc1951).
+
+## License
+
+nostrwire is released under the [MIT License](LICENSE).
