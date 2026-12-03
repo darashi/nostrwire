@@ -186,7 +186,7 @@ fn serve(socket: &mut TcpStream, relay: &Mutex<Relay>, id: usize) -> io::Result<
         let mut input = &buffer[..size];
         while let Some(received) = connection.receive(&mut input) {
             match received {
-                Received::Message(message) => handle_message(relay, id, message),
+                Received::Message { message, .. } => handle_message(relay, id, message),
                 Received::Invalid { reply, .. } => relay.lock().unwrap().reply(id, reply),
                 Received::Opened { response, .. } => {
                     let opened = Outgoing::Opened(response, connection.encoder());

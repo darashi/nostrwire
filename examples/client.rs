@@ -61,8 +61,8 @@ fn main() -> io::Result<()> {
                     let publish = ClientMessage::Event(note.clone());
                     socket.write_all(&publish.to_frame(connection.encoder()))?;
                 }
-                Received::Message(message) => {
-                    println!("{}", message.to_json());
+                Received::Message { message, text } => {
+                    println!("{text}");
                     match message {
                         RelayMessage::Ok { id, .. } if id == note.id => {
                             let mut notes = Filter::default();

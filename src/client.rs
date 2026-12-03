@@ -50,7 +50,12 @@ impl core::error::Error for InvalidUrl {}
 #[non_exhaustive]
 pub enum Received {
     /// A complete Nostr relay message for the application.
-    Message(RelayMessage),
+    Message {
+        /// The decoded message.
+        message: RelayMessage,
+        /// The message as received, for storage that takes event JSON as is.
+        text: String,
+    },
     /// A malformed or unknown relay message. The connection stays open.
     Invalid {
         /// What is wrong with the message.
@@ -304,7 +309,7 @@ impl Connection {
                 }
                 Some(match event {
                     Event::Text(text) => match RelayMessage::parse(&text) {
-                        Ok(message) => Received::Message(message),
+                        Ok(message) => Received::Message { message, text },
                         Err(error) => Received::Invalid { error, text },
                     },
                     Event::Write(bytes) => Received::Write(bytes),

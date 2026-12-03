@@ -65,10 +65,14 @@ fn socket_bytes_to_client_message_and_relay_message_to_socket_bytes() {
     }
     let [
         Received::Write(pong),
-        Received::Message(ClientMessage::Req {
-            subscription,
-            filters,
-        }),
+        Received::Message {
+            message:
+                ClientMessage::Req {
+                    subscription,
+                    filters,
+                },
+            ..
+        },
         Received::Invalid {
             reply:
                 RelayMessage::Closed {
@@ -78,7 +82,10 @@ fn socket_bytes_to_client_message_and_relay_message_to_socket_bytes() {
             error,
             text,
         },
-        Received::Message(ClientMessage::Close(closed)),
+        Received::Message {
+            message: ClientMessage::Close(closed),
+            ..
+        },
         Received::WriteAndClose(close),
     ] = &received[..]
     else {
@@ -114,13 +121,16 @@ fn extension_messages_share_an_open_websocket() {
     .concat();
     let mut input = wire.as_slice();
     assert!(matches!(connection.receive(&mut input),
-        Some(Received::Message(ClientMessage::Count { subscription, filters }))
+        Some(Received::Message { message: ClientMessage::Count { subscription, filters }, .. })
         if subscription == "q" && filters[0].search.as_deref() == Some("rust")));
     assert!(matches!(connection.receive(&mut input),
         Some(Received::Invalid { reply: RelayMessage::NegErr { subscription, .. }, .. }) if subscription == "q"));
     assert_eq!(
         connection.receive(&mut input),
-        Some(Received::Message(ClientMessage::NegClose(sid("q"))))
+        Some(Received::Message {
+            message: ClientMessage::NegClose(sid("q")),
+            text: r#"["NEG-CLOSE","q"]"#.into(),
+        })
     );
     assert!(input.is_empty());
     assert_eq!(
@@ -189,8 +199,14 @@ fn pipelined_upgrade_fragmented_utf8_and_ping_at_every_split() {
             path: "/".into(),
         },
         Received::Write(vec![0x8a, 2, b'h', b'i']),
-        Received::Message(ClientMessage::Close(sid("🚀"))),
-        Received::Message(ClientMessage::Close(sid("next"))),
+        Received::Message {
+            message: ClientMessage::Close(sid("🚀")),
+            text: r#"["CLOSE","🚀"]"#.into(),
+        },
+        Received::Message {
+            message: ClientMessage::Close(sid("next")),
+            text: r#"["CLOSE","next"]"#.into(),
+        },
     ];
 
     for split in 0..=data.len() {
@@ -354,7 +370,13 @@ fn frame_lengths_and_server_encoding() {
         for chunk in data.chunks(3) {
             events.extend(feed(&mut connection, chunk));
         }
-        assert_eq!(events, [Received::Message(ClientMessage::Close(sid("s")))]);
+        assert_eq!(
+            events,
+            [Received::Message {
+                message: ClientMessage::Close(sid("s")),
+                text: text.clone(),
+            }]
+        );
         let output = connection.encoder().text(&text);
         assert_eq!(output[0], 0x81);
         assert_eq!(output[1], data[1] & 127);
@@ -398,7 +420,7 @@ fn protocol_errors_return_a_close_code_and_stop_decoding() {
         .concat();
         let events = feed(&mut connection, &input);
         assert!(
-            matches!(&events[..], [Received::Message(ClientMessage::Close(s)), Received::Failed { error, bytes }]
+            matches!(&events[..], [Received::Message { message: ClientMessage::Close(s), .. }, Received::Failed { error, bytes }]
                 if s == "before" && error.code == expected && bytes[2..] == expected.to_be_bytes())
         );
         assert!(connection.receive_eof().is_none());

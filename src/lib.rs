@@ -9,6 +9,10 @@
 //! its connection's encoder, a [`relay::Encoder`] or a [`client::Encoder`], so
 //! `to_frame` cannot frame a message for the wrong role. The application owns
 //! the socket and performs all I/O.
+//!
+//! nostrwire does not handle private keys. It verifies and matches events using
+//! public data only. Build an [`UnsignedEvent`] and sign it with a signer of
+//! your choice.
 #![no_std]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -38,8 +42,8 @@ mod prelude {
 
 pub use error::{ParseError, Rejection};
 pub use protocol::{
-    AuthEvent, ClientMessage, Event, Filter, Filters, NegentropyMessage, NotAuthEvent,
-    RelayMessage, SubscriptionId, Tag, TagName,
+    AuthEvent, ClientMessage, Event, Filter, Filters, InvalidSignature, NegentropyMessage,
+    NotAuthEvent, RelayMessage, SubscriptionId, Tag, TagName, UnsignedEvent,
 };
 
 #[cfg(doctest)]

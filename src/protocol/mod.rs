@@ -37,6 +37,138 @@ pub struct Event {
     pub sig: [u8; 64],
 }
 
+/// An event before it is signed: the fields that its ID covers.
+///
+/// nostrwire does not handle private keys. Sign [`UnsignedEvent::id`] with a
+/// signer of your choice and pass the signature to [`UnsignedEvent::sign`], or
+/// give [`UnsignedEvent::to_json`] to a NIP-07 or NIP-46 signer and read the
+/// signed event it returns with [`Event::from_json`].
+///
+/// ```
+/// use nostrwire::{Event, UnsignedEvent};
+///
+/// let note = UnsignedEvent {
+///     pubkey: [0x79; 32],
+///     created_at: 1_700_000_000,
+///     kind: 1,
+///     tags: Vec::new(),
+///     content: "hello".into(),
+/// };
+/// assert_eq!(
+///     note.to_json(),
+///     format!(
+///         r#"{{"pubkey":"{}","created_at":1700000000,"kind":1,"tags":[],"content":"hello"}}"#,
+///         "79".repeat(32)
+///     )
+/// );
+/// let error = note.clone().sign([0; 64]).unwrap_err();
+/// assert_eq!(error.into_unsigned(), note);
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnsignedEvent {
+    /// The author's x-only public key, which must be the signer's.
+    pub pubkey: [u8; 32],
+    /// Unix timestamp in seconds.
+    pub created_at: i64,
+    /// Event kind.
+    pub kind: u16,
+    /// Tags, each a name followed by values.
+    pub tags: Vec<Tag>,
+    /// Arbitrary content.
+    pub content: String,
+}
+
+impl UnsignedEvent {
+    /// A NIP-42 authentication event of kind 22242 that answers `challenge`
+    /// from the relay at `relay`, such as `wss://relay.example/`.
+    pub fn auth(pubkey: [u8; 32], created_at: i64, relay: &str, challenge: &str) -> Self {
+        Self {
+            pubkey,
+            created_at,
+            kind: AuthEvent::KIND,
+            tags: vec![
+                Tag::new("relay", [relay]),
+                Tag::new("challenge", [challenge]),
+            ],
+            content: String::new(),
+        }
+    }
+
+    /// The event ID: the SHA-256 of the canonical NIP-01 serialization, which
+    /// is the 32-byte message to sign with BIP-340.
+    pub fn id(&self) -> [u8; 32] {
+        event_id(
+            &self.pubkey,
+            self.created_at,
+            self.kind,
+            &self.tags,
+            &self.content,
+        )
+    }
+
+    /// Attach a BIP-340 signature of [`UnsignedEvent::id`]. It returns the
+    /// signed event only when the signature is valid for the public key, so a
+    /// wrong key or a changed field is caught here rather than by the relay.
+    pub fn sign(self, sig: [u8; 64]) -> Result<Event, InvalidSignature> {
+        let id = self.id();
+        if !verify(&self.pubkey, &id, &sig) {
+            return Err(InvalidSignature(self));
+        }
+        let Self {
+            pubkey,
+            created_at,
+            kind,
+            tags,
+            content,
+        } = self;
+        Ok(Event {
+            id,
+            pubkey,
+            created_at,
+            kind,
+            tags,
+            content,
+            sig,
+        })
+    }
+
+    /// Encode the event as a JSON object without `id` and `sig`, the input
+    /// that NIP-07 and NIP-46 signers take.
+    pub fn to_json(&self) -> String {
+        let mut out = format!(
+            "{{\"pubkey\":\"{}\",\"created_at\":{},\"kind\":{},\"tags\":",
+            Hex(&self.pubkey),
+            self.created_at,
+            self.kind
+        );
+        write_tags(&mut out, &self.tags);
+        out.push_str(",\"content\":");
+        quote(&mut out, &self.content);
+        out.push('}');
+        out
+    }
+}
+
+/// The error of [`UnsignedEvent::sign`]: the signature is not valid for the
+/// event's ID and public key. It returns the unsigned event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InvalidSignature(UnsignedEvent);
+
+impl InvalidSignature {
+    /// The event that was not signed.
+    pub fn into_unsigned(self) -> UnsignedEvent {
+        self.0
+    }
+}
+
+impl fmt::Display for InvalidSignature {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("invalid signature")
+    }
+}
+
+impl core::error::Error for InvalidSignature {}
+
 /// A NIP-42 authentication event: an [`Event`] of kind 22242.
 ///
 /// [`ClientMessage::Auth`] carries one, so every `AUTH` message has the kind
@@ -301,6 +433,21 @@ fn parse_hex<const N: usize>(value: &Value) -> json::Result<[u8; N]> {
     unhex(value.string()?).ok_or(ParseError::InvalidHex)
 }
 
+fn event_id(
+    pubkey: &[u8; 32],
+    created_at: i64,
+    kind: u16,
+    tags: &[Tag],
+    content: &str,
+) -> [u8; 32] {
+    let mut out = format!("[0,\"{}\",{created_at},{kind},", Hex(pubkey));
+    write_tags(&mut out, tags);
+    out.push(',');
+    quote(&mut out, content);
+    out.push(']');
+    sha256(out.as_bytes())
+}
+
 fn write_tags(out: &mut String, tags: &[Tag]) {
     out.push('[');
     for (i, tag) in tags.iter().enumerate() {
@@ -352,17 +499,13 @@ impl Event {
 
     /// Hash the canonical NIP-01 serialization of the signed fields.
     pub fn computed_id(&self) -> [u8; 32] {
-        let mut out = format!(
-            "[0,\"{}\",{},{},",
-            Hex(&self.pubkey),
+        event_id(
+            &self.pubkey,
             self.created_at,
-            self.kind
-        );
-        write_tags(&mut out, &self.tags);
-        out.push(',');
-        quote(&mut out, &self.content);
-        out.push(']');
-        sha256(out.as_bytes())
+            self.kind,
+            &self.tags,
+            &self.content,
+        )
     }
 
     /// Check that the ID matches the content and the signature is valid for

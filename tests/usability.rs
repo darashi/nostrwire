@@ -280,7 +280,10 @@ fn server_initiated_ping_and_close() {
     assert_eq!(
         feed(&mut connection, &input),
         [
-            Received::Message(ClientMessage::Close(sid("s"))),
+            Received::Message {
+                message: ClientMessage::Close(sid("s")),
+                text: r#"["CLOSE","s"]"#.into(),
+            },
             Received::WriteAndClose(Vec::new()),
         ]
     );
@@ -364,7 +367,7 @@ fn text_of(received: Vec<Received>) -> Vec<String> {
     received
         .into_iter()
         .map(|r| match r {
-            Received::Message(m) => format!("{m:?}"),
+            Received::Message { message, .. } => format!("{message:?}"),
             Received::Invalid { reply, .. } => reply.to_json(),
             other => panic!("{other:?}"),
         })
@@ -420,7 +423,10 @@ fn messages_compressed_without_context_takeover_and_small_windows() {
     let received = feed(&mut connection, &masked(0x81, br#"["CLOSE","x"]"#));
     assert_eq!(
         received,
-        [Received::Message(ClientMessage::Close(sid("x")))]
+        [Received::Message {
+            message: ClientMessage::Close(sid("x")),
+            text: r#"["CLOSE","x"]"#.into(),
+        }]
     );
 }
 
@@ -507,6 +513,9 @@ fn outgoing_frames_compress_when_agreed() {
     assert_eq!(frame[0], 0xc1);
     assert_eq!(
         client.receive(&mut frame.as_slice()),
-        Some(client::Received::Message(message))
+        Some(client::Received::Message {
+            text: message.to_json(),
+            message,
+        })
     );
 }

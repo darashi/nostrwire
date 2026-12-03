@@ -1,6 +1,6 @@
 use nostrwire::{
     AuthEvent, ClientMessage, Event, Filter, Filters, NegentropyMessage, ParseError, Rejection,
-    RelayMessage, SubscriptionId, Tag, TagName,
+    RelayMessage, SubscriptionId, Tag, TagName, UnsignedEvent,
 };
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -405,4 +405,68 @@ fn empty_tags_are_rejected_by_the_constructor_and_the_parser() {
     assert_eq!(Tag::try_from(Vec::new()), Err(ParseError::EmptyTag));
     let json = tagged().to_json().replacen(r#"[""]"#, "[]", 1);
     assert_eq!(Event::from_json(&json), Err(ParseError::EmptyTag));
+}
+
+fn unsigned(event: &Event) -> UnsignedEvent {
+    UnsignedEvent {
+        pubkey: event.pubkey,
+        created_at: event.created_at,
+        kind: event.kind,
+        tags: event.tags.clone(),
+        content: event.content.clone(),
+    }
+}
+
+#[test]
+fn signing_accepts_only_a_valid_signature_of_the_id() {
+    let count = include_str!("data/events.jsonl").lines().count();
+    for index in 0..count {
+        let event = event(index);
+        let note = unsigned(&event);
+        assert_eq!(note.id(), event.id, "event {index}");
+        assert_eq!(note.clone().sign(event.sig), Ok(event.clone()));
+
+        let mut flipped = event.sig;
+        flipped[index % 64] ^= 1;
+        assert_eq!(
+            note.clone().sign(flipped).unwrap_err().into_unsigned(),
+            note
+        );
+        let other = self::event((index + 1) % count);
+        assert!(note.clone().sign(other.sig).is_err(), "event {index}");
+        let changed = UnsignedEvent {
+            content: format!("{} ", note.content),
+            ..note.clone()
+        };
+        assert!(changed.sign(event.sig).is_err(), "event {index}");
+    }
+}
+
+#[test]
+fn unsigned_events_encode_for_external_signers() {
+    let note = unsigned(&event(0));
+    let mut expected = event(0).to_json();
+    // The signed event adds only its ID before and its signature after.
+    let id = format!(r#""id":"{}","#, nostrwire::hex::encode(&event(0).id));
+    let sig = format!(r#","sig":"{}""#, nostrwire::hex::encode(&event(0).sig));
+    expected = expected.replace(&id, "").replace(&sig, "");
+    assert_eq!(note.to_json(), expected);
+}
+
+#[test]
+fn auth_events_answer_the_challenge_for_the_relay() {
+    let note = UnsignedEvent::auth([1; 32], 1_700_000_000, "wss://relay.example/", "c\"1");
+    assert_eq!(note.kind, AuthEvent::KIND);
+    assert_eq!(
+        note.tags,
+        [
+            Tag::new("relay", ["wss://relay.example/"]),
+            Tag::new("challenge", ["c\"1"]),
+        ]
+    );
+    assert!(note.content.is_empty());
+    assert!(
+        note.to_json()
+            .ends_with(r#""kind":22242,"tags":[["relay","wss://relay.example/"],["challenge","c\"1"]],"content":""}"#)
+    );
 }

@@ -33,7 +33,12 @@ const BAD: &str = "400 Bad Request";
 #[non_exhaustive]
 pub enum Received {
     /// A complete Nostr client message for the application.
-    Message(ClientMessage),
+    Message {
+        /// The decoded message.
+        message: ClientMessage,
+        /// The message as received, for storage that takes event JSON as is.
+        text: String,
+    },
     /// A malformed Nostr message. Send the reply and continue.
     Invalid {
         /// The reply to send: a `NOTICE`, an `OK` for an event whose ID could
@@ -231,7 +236,7 @@ impl Connection {
                 }
                 Some(match event {
                     Event::Text(text) => match ClientMessage::parse(&text) {
-                        Ok(message) => Received::Message(message),
+                        Ok(message) => Received::Message { message, text },
                         Err(Rejection { error, reply }) => Received::Invalid { reply, error, text },
                     },
                     Event::Write(bytes) => Received::Write(bytes),

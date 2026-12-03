@@ -70,7 +70,15 @@ fn receive_req(size: usize, chunk_size: usize) {
         &format!("relay/receive/{size}/chunk-{chunk_size}"),
         &client_frame(&text),
         chunk_size,
-        |received| matches!(received, Received::Message(ClientMessage::Req { .. })),
+        |received| {
+            matches!(
+                received,
+                Received::Message {
+                    message: ClientMessage::Req { .. },
+                    ..
+                }
+            )
+        },
     );
 }
 
@@ -147,7 +155,13 @@ fn deflate_paths(event: &Event) {
     assert_ne!(wire[0] & 0x40, 0, "the client frame is compressed");
     let received = connection.receive(&mut wire.as_slice());
     assert!(
-        matches!(received, Some(Received::Message(ClientMessage::Event(_)))),
+        matches!(
+            received,
+            Some(Received::Message {
+                message: ClientMessage::Event(_),
+                ..
+            })
+        ),
         "{received:?}"
     );
     measure("relay/receive/deflate-event", || {

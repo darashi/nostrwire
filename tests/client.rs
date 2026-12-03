@@ -237,7 +237,13 @@ fn messages_flow_both_ways_with_and_without_compression() {
         if deflate {
             assert_eq!(wire[0], 0xc1, "a long EVENT is compressed");
         }
-        let expected: Vec<_> = outgoing.into_iter().map(relay::Received::Message).collect();
+        let expected: Vec<_> = outgoing
+            .into_iter()
+            .map(|message| relay::Received::Message {
+                text: message.to_json(),
+                message,
+            })
+            .collect();
         assert_eq!(relay_feed(&mut relay, &wire), expected);
 
         let replies = [
@@ -250,7 +256,13 @@ fn messages_flow_both_ways_with_and_without_compression() {
             .iter()
             .flat_map(|m| m.to_frame(relay.encoder()))
             .collect();
-        let expected: Vec<_> = replies.into_iter().map(client::Received::Message).collect();
+        let expected: Vec<_> = replies
+            .into_iter()
+            .map(|message| client::Received::Message {
+                text: message.to_json(),
+                message,
+            })
+            .collect();
         for chunk in [1, 7, wire.len()] {
             let received: Vec<_> = wire
                 .chunks(chunk)
@@ -272,7 +284,10 @@ fn messages_flow_both_ways_with_and_without_compression() {
                 &mut client,
                 &RelayMessage::eose(sid("x")).to_frame(relay.encoder())
             ),
-            [client::Received::Message(RelayMessage::eose(sid("x")))]
+            [client::Received::Message {
+                message: RelayMessage::eose(sid("x")),
+                text: r#"["EOSE","x"]"#.into(),
+            }]
         );
     }
 }
@@ -371,12 +386,18 @@ fn frames_after_the_upgrade_response_in_the_same_read_are_kept() {
         );
         assert_eq!(
             received[1],
-            client::Received::Message(RelayMessage::auth("challenge"))
+            client::Received::Message {
+                message: RelayMessage::auth("challenge"),
+                text: r#"["AUTH","challenge"]"#.into(),
+            }
         );
         assert!(matches!(&received[2], client::Received::Write(pong) if pong[..2] == [0x8a, 0x80]));
         assert_eq!(
             received[3..],
-            [client::Received::Message(RelayMessage::eose(sid("s")))]
+            [client::Received::Message {
+                message: RelayMessage::eose(sid("s")),
+                text: r#"["EOSE","s"]"#.into(),
+            }]
         );
     }
 }
@@ -453,7 +474,7 @@ fn relay_messages_compressed_by_zlib_arrive_through_the_client() {
             frame.extend(compressed);
             let text = String::from_utf8(unhex(plain)).unwrap();
             let expected = match RelayMessage::parse(&text) {
-                Ok(message) => client::Received::Message(message),
+                Ok(message) => client::Received::Message { message, text },
                 Err(error) => client::Received::Invalid { error, text },
             };
             assert_eq!(client_feed(&mut client, &frame), [expected]);
@@ -695,7 +716,7 @@ fn interim_responses_before_the_upgrade_are_skipped() {
                 &received[..],
                 [
                     client::Received::Opened { headers },
-                    client::Received::Message(RelayMessage::Notice(text)),
+                    client::Received::Message { message: RelayMessage::Notice(text), .. },
                 ] if text == "hi" && !headers.iter().any(|(name, _)| name == "link")
             ),
             "{split}: {received:?}"
