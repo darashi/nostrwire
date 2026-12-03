@@ -200,7 +200,7 @@ impl RelayMessage {
                         .map(|hll| {
                             unhex_bytes(hll.string()?)
                                 .and_then(|registers| registers.try_into().ok())
-                                .ok_or(ParseError::InvalidHex)
+                                .ok_or(ParseError::InvalidHll)
                         })
                         .transpose()?,
                 }
@@ -227,7 +227,7 @@ impl RelayMessage {
     /// permessage-deflate was agreed. Only a relay encoder is accepted,
     /// because a client rejects masked frames:
     ///
-    /// ```compile_fail
+    /// ```compile_fail,E0308
     /// let encoder = nostrwire::client::Connection::upgraded([0; 32]).encoder();
     /// nostrwire::RelayMessage::notice("hi").to_frame(encoder);
     /// ```

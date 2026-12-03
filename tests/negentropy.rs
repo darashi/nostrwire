@@ -118,6 +118,27 @@ fn malformed_reconciliation_requests() {
 }
 
 #[test]
+fn invalid_hex_is_typed_in_both_directions() {
+    let invalid = ParseError::InvalidNegentropyHex;
+    for hex in ["616", "61+1", "6g"] {
+        assert_eq!(
+            ClientMessage::parse(&format!(r#"["NEG-MSG","sync","{hex}"]"#)),
+            Err(Rejection {
+                error: invalid,
+                reply: RelayMessage::neg_err(
+                    SubscriptionId::new("sync").unwrap(),
+                    "invalid: invalid hex-encoded Negentropy message"
+                ),
+            })
+        );
+        assert_eq!(
+            RelayMessage::parse(&format!(r#"["NEG-MSG","sync","{hex}"]"#)),
+            Err(invalid)
+        );
+    }
+}
+
+#[test]
 fn empty_messages_are_rejected_by_the_constructor_and_the_parser() {
     let empty = ParseError::EmptyNegentropyMessage;
     assert_eq!(NegentropyMessage::try_from(Vec::new()), Err(empty));

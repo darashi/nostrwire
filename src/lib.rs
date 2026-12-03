@@ -7,8 +7,8 @@
 //! socket to [`client::Connection::receive`] and handles each
 //! [`RelayMessage`]. Each side encodes outgoing messages with `to_frame` and
 //! its connection's encoder, a [`relay::Encoder`] or a [`client::Encoder`], so
-//! a message cannot be framed for the wrong role. The application owns the
-//! socket and performs all I/O.
+//! `to_frame` cannot frame a message for the wrong role. The application owns
+//! the socket and performs all I/O.
 #![no_std]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

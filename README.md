@@ -4,7 +4,7 @@ nostrwire is a Sans-I/O library that converts between socket bytes and Nostr mes
 
 Both roles work the same way. Create one connection per socket. Pass bytes read from the socket as a slice (`&[u8]`) to `connection.receive(&mut input)`. The connection handles the HTTP upgrade and reassembles WebSocket frames into Nostr messages. Each call returns at most one result and advances `input` past the consumed bytes. Handle the result, then call again with the remaining slice until the method returns `None`. The connection keeps partial headers and frames between reads.
 
-To send, call `to_frame(encoder)` on a message to get a complete WebSocket text frame, where `encoder` comes from `connection.encoder()`. A relay connection returns a `relay::Encoder`, which `RelayMessage::to_frame` takes, and a client connection returns a `client::Encoder`, which `ClientMessage::to_frame` takes, so a message cannot be framed for the wrong side. The encoder is `Copy`, so a writer thread can keep its own.
+To send, call `to_frame(encoder)` on a message to get a complete WebSocket text frame, where `encoder` comes from `connection.encoder()`. A relay connection returns a `relay::Encoder`, which `RelayMessage::to_frame` takes, and a client connection returns a `client::Encoder`, which `ClientMessage::to_frame` takes, so `to_frame` cannot frame a message for the wrong side. For a message that these types do not model, `encoder.text(json)` frames arbitrary text. It masks the frame as the encoder's role requires but does not check which side the text is for. The encoder is `Copy`, so a writer thread can keep its own.
 
 ## Relay
 
@@ -26,7 +26,7 @@ At EOF, call `connection.receive_eof()`. Write any bytes it returns before closi
 
 ### Send to a client
 
-Call `to_frame(encoder)` on a `RelayMessage`. The encoder compresses the frame when the client agreed to permessage-deflate. Constructors such as `RelayMessage::ok`, `eose`, `closed`, `notice`, `count` and `event` leave the optional fields empty. Replies take the `SubscriptionId` from the client's request, which was checked when it was parsed.
+Call `to_frame(encoder)` on a `RelayMessage`. The encoder compresses the frame when the client agreed to permessage-deflate. Constructors such as `RelayMessage::ok`, `eose`, `closed`, `notice` and `count` leave the optional fields empty, and `RelayMessage::event` takes an `Event` or an `Arc<Event>`. Replies take the `SubscriptionId` from the client's request, which was checked when it was parsed.
 
 ```rust
 use std::io::{self, Write};
@@ -89,7 +89,7 @@ Frames that arrive in the same read as the upgrade response are kept and decoded
 
 ### Send to a relay
 
-Call `to_frame(encoder)` on a `ClientMessage`. The frame is masked, and compressed when the relay agreed to permessage-deflate. `ClientMessage::req`, `count` and `close` build the common requests, and `Filter::default()` with its fields set builds a filter. `SubscriptionId::new` checks that an ID is non-empty and at most 64 characters, as NIP-01 requires.
+Call `to_frame(encoder)` on a `ClientMessage`. The frame is masked, and compressed when the relay agreed to permessage-deflate. `ClientMessage::req`, `count` and `close` build the common requests, and `Filter::default()` with its fields set builds a filter. A request takes one `Filter`, or `Filters::new(first, rest)` for several, so it always has at least one, as NIP-01 requires. `Filters::try_from(vec)` checks a list built at run time. `SubscriptionId::new` checks that an ID is non-empty and at most 64 characters, as NIP-01 requires.
 
 ```rust
 use nostrwire::{ClientMessage, Filter, SubscriptionId, client};
@@ -98,7 +98,7 @@ let mut connection = client::Connection::new("wss://relay.example/", [7; 32]).un
 let mut notes = Filter::default();
 notes.kinds = Some([1].into());
 notes.limit = Some(10);
-let req = ClientMessage::req(SubscriptionId::new("notes").unwrap(), [notes]);
+let req = ClientMessage::req(SubscriptionId::new("notes").unwrap(), notes);
 assert_eq!(req.to_json(), r#"["REQ","notes",{"kinds":[1],"limit":10}]"#);
 let frame = req.to_frame(connection.encoder());
 assert_eq!(frame[1] & 0x80, 0x80); // masked
@@ -122,7 +122,7 @@ When using a WebSocket implementation that handles text messages, use the JSON f
 
 ## Match events and IDs
 
-`Filter::matches(&event)` checks the NIP-01 conditions: IDs, authors, kinds, `since`, `until` and single-letter tags. It ignores `limit`, which applies to the initial query, and `search`, whose meaning NIP-50 leaves to the relay. A `REQ` matches an event when any of its filters does. `Filter::tags` maps a `TagName`, one ASCII letter other than `e` and `p`, to the accepted values, and `Filter::e_tags` and `Filter::p_tags` hold the event IDs and public keys of `#e` and `#p` as bytes. `Filter::to_json` encodes the tag conditions as `"#t":[...]` fields in letter order, and `Filter::from_json` decodes them.
+`Filter::matches(&event)` checks the NIP-01 conditions: IDs, authors, kinds, `since`, `until` and single-letter tags. It ignores `limit`, which applies to the initial query, and `search`, whose meaning NIP-50 leaves to the relay. A `REQ` matches an event when any of its filters does. `Filter::tags` maps a `TagName`, one ASCII letter, to the accepted values, and an event matches when one of its tags with that name has an accepted first value. The values of `#e` and `#p` are strings like any other, compared as written, so filters from the wild parse even when they are not lowercase hex. `ids` and `authors` are bytes and must be lowercase hex. `Filter::to_json` encodes the tag conditions as `"#t":[...]` fields in letter order, and `Filter::from_json` decodes them.
 
 `nostrwire::hex::encode` and `nostrwire::hex::decode::<32>` convert IDs, public keys and signatures to and from the lowercase hex that NIP-01 requires.
 
@@ -172,9 +172,11 @@ The relay example keeps the latest version of replaceable and addressable events
 cargo test --offline
 ```
 
+Stable rustdoc ignores the error codes of `compile_fail` examples. `cargo +nightly test --offline --doc` also checks that each example fails with its code.
+
 The message tests use events signed by an independent implementation. The signature tests use the official test vectors. The WebSocket tests use the RFC 6455 handshake and masking examples, and the compression tests use the RFC 7692 examples and messages compressed by zlib. The client and relay are also tested against each other. All fixtures are included in the repository. [BIP-340 test vectors](https://github.com/bitcoin/bips/blob/master/bip-0340/test-vectors.csv)
 
-Run `cargo bench --offline --bench relay_paths` to measure event verification, JSON parsing, relay message encoding, compression, and the relay receive path. The `relay/receive/*` results cover a whole `relay::Connection::receive` call: WebSocket frame decoding plus parsing the client message, which dominates for large payloads. Each result is the median of five timed batches, in nanoseconds per operation. To compare revisions, use the same inputs, Rust toolchain, and build flags for both runs.
+Run `cargo bench --offline --bench relay_paths` to measure event verification, JSON parsing, relay message encoding, compression, and the relay receive path. The `relay/receive/*` results cover a whole `relay::Connection::receive` call on a masked client frame: WebSocket frame decoding plus parsing the client message. The sized items send a `REQ` whose `search` string pads it to that many bytes, and `deflate-event` sends a compressed `EVENT`. The `relay/frame-only/*` items send text that the JSON parser rejects at its first byte, so they measure frame decoding, unmasking and UTF-8 validation alone. Parsing the long string still dominates the sized `REQ` items, so look for framing regressions in the `frame-only` items. Each result is the median of five timed batches, in nanoseconds per operation. To compare revisions, use the same inputs, Rust toolchain, and build flags for both runs.
 
 The protocol specifications are [NIP-01](https://github.com/nostr-protocol/nips/blob/master/01.md), [BIP-340](https://github.com/bitcoin/bips/blob/master/bip-0340.mediawiki), [RFC 6455](https://www.rfc-editor.org/rfc/rfc6455), [RFC 7692](https://www.rfc-editor.org/rfc/rfc7692), and [RFC 1951](https://www.rfc-editor.org/rfc/rfc1951).
 

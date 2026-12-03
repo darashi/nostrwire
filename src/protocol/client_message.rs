@@ -163,7 +163,7 @@ impl ClientMessage {
     /// when permessage-deflate was agreed, compressed. Only a client encoder
     /// is accepted, because a relay rejects unmasked frames:
     ///
-    /// ```compile_fail
+    /// ```compile_fail,E0308
     /// let encoder = nostrwire::relay::Connection::upgraded().encoder();
     /// let id = nostrwire::SubscriptionId::new("s").unwrap();
     /// nostrwire::ClientMessage::close(id).to_frame(encoder);

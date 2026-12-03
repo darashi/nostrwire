@@ -68,7 +68,7 @@ fn main() -> io::Result<()> {
                             let mut notes = Filter::default();
                             notes.kinds = Some([1].into());
                             notes.limit = Some(10);
-                            let req = ClientMessage::req(request.clone(), [notes]);
+                            let req = ClientMessage::req(request.clone(), notes);
                             socket.write_all(&req.to_frame(connection.encoder()))?;
                         }
                         RelayMessage::Eose { subscription, .. } if subscription == request => {

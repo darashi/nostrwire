@@ -18,8 +18,8 @@ pub fn encode(bytes: &[u8]) -> String {
 }
 
 /// Decode exactly `N` bytes from lowercase hex, as NIP-01 requires for IDs,
-/// public keys, signatures and `#e`/`#p` filter values. Uppercase digits and
-/// any other length return `None`.
+/// public keys and signatures. Uppercase digits and any other length return
+/// `None`.
 pub fn decode<const N: usize>(text: &str) -> Option<[u8; N]> {
     crate::crypto::unhex(text)
 }

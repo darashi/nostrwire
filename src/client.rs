@@ -124,8 +124,10 @@ impl Encoder {
     }
 
     /// Encode arbitrary text as one masked text frame, for a message that
-    /// [`ClientMessage`](crate::ClientMessage) does not model. Short
-    /// messages, and messages that do not get smaller, are sent uncompressed.
+    /// [`ClientMessage`](crate::ClientMessage) does not model. The text is not
+    /// checked, so it is up to the caller to send a client-to-relay message.
+    /// Short messages, and messages that do not get smaller, are sent
+    /// uncompressed.
     pub fn text(&self, text: &str) -> Vec<u8> {
         self.0.text(text)
     }

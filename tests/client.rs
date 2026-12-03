@@ -227,7 +227,7 @@ fn messages_flow_both_ways_with_and_without_compression() {
         kinds.limit = Some(10);
         let outgoing = [
             ClientMessage::Event(note.clone()),
-            ClientMessage::req(sid("notes"), [kinds]),
+            ClientMessage::req(sid("notes"), kinds),
             ClientMessage::close(sid("notes")),
         ];
         let wire: Vec<u8> = outgoing

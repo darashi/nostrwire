@@ -420,7 +420,7 @@ mod tests {
     fn authentication_and_sync_do_not_publish_or_change_subscriptions() {
         let mut relay = Relay::default();
         let replies = connect(&mut relay, 1);
-        relay.subscribe(1, sid("s"), [Filter::default()].into());
+        relay.subscribe(1, sid("s"), Filter::default().into());
         assert_eq!(messages(&replies), [RelayMessage::eose(sid("s"))]);
         let relay = Mutex::new(relay);
         let mut auth = events().remove(0);

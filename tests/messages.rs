@@ -1,5 +1,5 @@
 use nostrwire::{
-    AuthEvent, ClientMessage, Event, Filter, NegentropyMessage, ParseError, Rejection,
+    AuthEvent, ClientMessage, Event, Filter, Filters, NegentropyMessage, ParseError, Rejection,
     RelayMessage, SubscriptionId, Tag, TagName,
 };
 use std::collections::BTreeSet;
@@ -49,8 +49,10 @@ fn full_filter() -> Filter {
     filter.ids = Some([note.id, [0; 32]].into());
     filter.authors = Some([note.pubkey].into());
     filter.kinds = Some([0, 1, 30023].into());
-    filter.e_tags = Some([note.id].into());
-    filter.p_tags = Some(BTreeSet::new());
+    filter
+        .tags
+        .insert(tag("e"), [nostrwire::hex::encode(&note.id)].into());
+    filter.tags.insert(tag("p"), BTreeSet::new());
     filter
         .tags
         .insert(tag("t"), ["rust".into(), "a\"b".into()].into());
@@ -72,11 +74,11 @@ fn every_client_message_round_trips_through_json() {
         ClientMessage::Event(event(0)),
         ClientMessage::Event(tagged()),
         ClientMessage::Auth(AuthEvent::try_from(auth).unwrap()),
-        ClientMessage::req(sid("notes"), [Filter::default()]),
-        ClientMessage::req(sid("notes"), [full_filter(), kinds.clone()]),
+        ClientMessage::req(sid("notes"), Filter::default()),
+        ClientMessage::req(sid("notes"), Filters::new(full_filter(), [kinds.clone()])),
         ClientMessage::close(sid("notes")),
         ClientMessage::close(sid(&"🚀".repeat(64))),
-        ClientMessage::count(sid("q"), [kinds.clone()]),
+        ClientMessage::count(sid("q"), kinds.clone()),
         ClientMessage::NegOpen {
             subscription: sid("sync"),
             filter: kinds,
@@ -134,7 +136,7 @@ fn client_messages_encode_as_nip01_json() {
     filter.limit = Some(10);
     filter.tags.insert(tag("t"), ["rust".into()].into());
     assert_eq!(
-        ClientMessage::req(sid("notes"), [filter, Filter::default()]).to_json(),
+        ClientMessage::req(sid("notes"), Filters::new(filter, [Filter::default()])).to_json(),
         r##"["REQ","notes",{"kinds":[1],"#t":["rust"],"limit":10},{}]"##
     );
     assert_eq!(
@@ -153,8 +155,8 @@ fn tag_conditions_encode_in_letter_order() {
     for name in ["q", "a", "Z", "f", "P", "E"] {
         filter.tags.insert(tag(name), [name.to_owned()].into());
     }
-    filter.e_tags = Some([[1; 32]].into());
-    filter.p_tags = Some(BTreeSet::new());
+    filter.tags.insert(tag("e"), ["01".repeat(32)].into());
+    filter.tags.insert(tag("p"), BTreeSet::new());
     let json = filter.to_json();
     assert_eq!(
         json,
@@ -168,22 +170,50 @@ fn tag_conditions_encode_in_letter_order() {
 
 #[test]
 fn tag_names_are_checked_like_filter_fields() {
-    for valid in ["t", "E", "P", "z", "A"] {
+    for valid in ["t", "E", "P", "z", "A", "e", "p"] {
         assert_eq!(tag(valid).as_str(), valid);
     }
-    for invalid in ["e", "p", "", "ab", "#t", "1", "é"] {
+    for invalid in ["", "ab", "#t", "1", "é"] {
         assert_eq!(TagName::new(invalid), Err(ParseError::UnknownFilterField));
-        if !matches!(invalid, "e" | "p") {
-            assert_eq!(
-                Filter::from_json(&format!(r##"{{"#{invalid}":[]}}"##)),
-                Err(ParseError::UnknownFilterField),
-                "{invalid}"
-            );
-        }
+        assert_eq!(
+            Filter::from_json(&format!(r##"{{"#{invalid}":[]}}"##)),
+            Err(ParseError::UnknownFilterField),
+            "{invalid}"
+        );
     }
-    // The values of #e and #p are lowercase hex IDs and keys.
-    for invalid in [r##"{"#e":["abc"]}"##, r##"{"#p":["AB"]}"##] {
-        assert_eq!(Filter::from_json(invalid), Err(ParseError::InvalidHex));
+}
+
+#[test]
+fn e_and_p_values_are_strings_from_the_wild() {
+    let upper = "AB".repeat(32);
+    for (name, value) in [
+        ("e", "abc"),
+        ("p", "AB"),
+        ("e", upper.as_str()),
+        ("p", upper.as_str()),
+        ("e", "not hex"),
+    ] {
+        let json = format!(r##"{{"#{name}":["{value}"]}}"##);
+        let parsed = Filter::from_json(&json).unwrap();
+        assert_eq!(parsed.tags[&tag(name)], BTreeSet::from([value.to_owned()]));
+        assert_eq!(parsed.to_json(), json);
+        let req = format!(r#"["REQ","q",{json}]"#);
+        assert!(
+            matches!(ClientMessage::parse(&req), Ok(ClientMessage::Req { .. })),
+            "{req}"
+        );
+    }
+    // ids and authors stay typed lowercase hex.
+    for invalid in [
+        format!(r#"{{"ids":["{upper}"]}}"#),
+        format!(r#"{{"authors":["{upper}"]}}"#),
+        r#"{"ids":["abc"]}"#.to_owned(),
+    ] {
+        assert_eq!(
+            Filter::from_json(&invalid),
+            Err(ParseError::InvalidHex),
+            "{invalid}"
+        );
     }
 }
 
@@ -280,7 +310,7 @@ fn malformed_relay_messages_name_the_problem() {
         ),
         (
             r#"["COUNT","q",{"count":1,"hll":"00"}]"#,
-            ParseError::InvalidHex,
+            ParseError::InvalidHll,
         ),
         (r#"["NEG-ERR","s","m",-1]"#, ParseError::InvalidInteger),
         (
@@ -325,7 +355,7 @@ fn malformed_relay_messages_name_the_problem() {
             r#"["COUNT","q",{{"count":1,"hll":"{}"}}]"#,
             "0g".repeat(256)
         )),
-        Err(ParseError::InvalidHex)
+        Err(ParseError::InvalidHll)
     );
     // Unknown COUNT fields are left for future NIPs.
     assert_eq!(

@@ -111,8 +111,9 @@ impl Encoder {
     }
 
     /// Encode arbitrary text as one text frame, for a message that
-    /// [`RelayMessage`] does not model. Short messages, and messages that do
-    /// not get smaller, are sent uncompressed.
+    /// [`RelayMessage`] does not model. The text is not checked, so it is up
+    /// to the caller to send a relay-to-client message. Short messages, and
+    /// messages that do not get smaller, are sent uncompressed.
     pub fn text(&self, text: &str) -> Vec<u8> {
         self.0.text(text)
     }

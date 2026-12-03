@@ -1,8 +1,10 @@
 use crate::ParseError;
+use crate::prelude::*;
 use alloc::sync::Arc;
 use core::borrow::Borrow;
 use core::fmt;
 use core::ops::Deref;
+use core::str::FromStr;
 
 /// A NIP-01 subscription ID: a non-empty string of at most 64 characters.
 ///
@@ -15,11 +17,15 @@ use core::ops::Deref;
 /// use nostrwire::{ClientMessage, Filter, RelayMessage, SubscriptionId};
 ///
 /// let id = SubscriptionId::new("notes").unwrap();
-/// let req = ClientMessage::req(id.clone(), [Filter::default()]);
+/// let req = ClientMessage::req(id.clone(), Filter::default());
 /// assert_eq!(req.to_json(), r#"["REQ","notes",{}]"#);
 /// assert_eq!(RelayMessage::eose(id).to_json(), r#"["EOSE","notes"]"#);
 /// assert!(SubscriptionId::new("").is_err());
 /// assert!(SubscriptionId::new("字".repeat(65)).is_err());
+/// let parsed: SubscriptionId = "notes".parse().unwrap();
+/// assert!(parsed == "notes" && parsed == *"notes" && parsed == String::from("notes"));
+/// assert!("notes" == parsed && *"notes" == parsed && String::from("notes") == parsed);
+/// assert!("".parse::<SubscriptionId>().is_err());
 /// ```
 ///
 /// Cloning it is cheap, so a relay can put it in every `EVENT` it delivers.
@@ -71,6 +77,15 @@ impl fmt::Display for SubscriptionId {
     }
 }
 
+impl FromStr for SubscriptionId {
+    type Err = ParseError;
+
+    /// Check the ID as [`SubscriptionId::new`] does.
+    fn from_str(id: &str) -> Result<Self, ParseError> {
+        Self::new(id)
+    }
+}
+
 impl PartialEq<str> for SubscriptionId {
     fn eq(&self, other: &str) -> bool {
         &*self.0 == other
@@ -80,5 +95,29 @@ impl PartialEq<str> for SubscriptionId {
 impl PartialEq<&str> for SubscriptionId {
     fn eq(&self, other: &&str) -> bool {
         &*self.0 == *other
+    }
+}
+
+impl PartialEq<String> for SubscriptionId {
+    fn eq(&self, other: &String) -> bool {
+        *self.0 == **other
+    }
+}
+
+impl PartialEq<SubscriptionId> for str {
+    fn eq(&self, other: &SubscriptionId) -> bool {
+        self == &*other.0
+    }
+}
+
+impl PartialEq<SubscriptionId> for &str {
+    fn eq(&self, other: &SubscriptionId) -> bool {
+        *self == &*other.0
+    }
+}
+
+impl PartialEq<SubscriptionId> for String {
+    fn eq(&self, other: &SubscriptionId) -> bool {
+        **self == *other.0
     }
 }

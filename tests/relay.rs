@@ -25,7 +25,7 @@ fn client_message_errors() {
     for filter in [
         r#"{"unknown":42}"#,
         r#"{"ids":["abc"]}"#,
-        r##"{"#p":["ABC"]}"##,
+        r#"{"authors":["ABC"]}"#,
         r#"{"limit":-1}"#,
         r#"{"kinds":[65536]}"#,
     ] {
@@ -34,6 +34,28 @@ fn client_message_errors() {
             ClientMessage::parse(&req),
             Err(Rejection { reply: RelayMessage::Closed { subscription, .. }, .. }) if subscription == "x"
         ));
+    }
+    let no_filters = (
+        ParseError::NoFilters,
+        "invalid: expected at least one filter",
+    );
+    let unknown = (
+        ParseError::UnknownFilterField,
+        "invalid: unsupported filter field",
+    );
+    for (command, filters, (error, reply)) in [
+        ("REQ", "", no_filters),
+        ("COUNT", "", no_filters),
+        ("REQ", r#",{"x":1}"#, unknown),
+        ("COUNT", r#",{},{"x":1}"#, unknown),
+    ] {
+        assert_eq!(
+            ClientMessage::parse(&format!(r#"["{command}","q"{filters}]"#)),
+            Err(Rejection {
+                error,
+                reply: RelayMessage::closed(sid("q"), reply),
+            })
+        );
     }
     for notice in [r#"["CLOSE",""]"#, r#"["WHAT"]"#, "[]", "not json"] {
         assert!(matches!(

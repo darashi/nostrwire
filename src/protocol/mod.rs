@@ -143,8 +143,10 @@ impl Deref for AuthEvent {
 ///
 /// let tag = Tag::new("t", ["rust"]);
 /// assert_eq!((tag.name(), tag.values()), ("t", &["rust".to_owned()][..]));
-/// assert_eq!(Tag::try_from(vec!["d".to_owned()]).unwrap().values(), [""; 0]);
+/// assert_eq!(Tag::named("d"), Tag::try_from(vec!["d".to_owned()]).unwrap());
+/// assert!(Tag::named("d").values().is_empty());
 /// assert!(Tag::try_from(Vec::new()).is_err());
+/// assert_eq!(tag.clone().into_vec(), ["t", "rust"]);
 /// let event = Event {
 ///     id: [0; 32],
 ///     pubkey: [0; 32],
@@ -183,6 +185,12 @@ impl Tag {
         Self(name.chain(values.into_iter().map(Into::into)).collect())
     }
 
+    /// A tag with this name and no values, such as `["d"]`. [`Tag::new`] with
+    /// an empty array would need the type of its elements spelled out.
+    pub fn named(name: impl Into<String>) -> Self {
+        Self(vec![name.into()])
+    }
+
     /// The tag name, its first element.
     pub fn name(&self) -> &str {
         &self.0[0]
@@ -191,6 +199,11 @@ impl Tag {
     /// The elements after the name.
     pub fn values(&self) -> &[String] {
         &self.0[1..]
+    }
+
+    /// All the elements, name first.
+    pub fn into_vec(self) -> Vec<String> {
+        self.0
     }
 }
 
@@ -280,8 +293,7 @@ impl TryFrom<Vec<u8>> for NegentropyMessage {
 }
 
 fn negentropy(value: &Value) -> json::Result<NegentropyMessage> {
-    let bytes = unhex_bytes(value.string()?)
-        .ok_or(ParseError::Shape("invalid hex-encoded Negentropy message"))?;
+    let bytes = unhex_bytes(value.string()?).ok_or(ParseError::InvalidNegentropyHex)?;
     NegentropyMessage::try_from(bytes)
 }
 
@@ -400,12 +412,9 @@ pub struct Filter {
     pub authors: Option<BTreeSet<[u8; 32]>>,
     /// Kinds to accept.
     pub kinds: Option<BTreeSet<u16>>,
-    /// `#e`: event IDs, one of which an `e` tag must reference.
-    pub e_tags: Option<BTreeSet<[u8; 32]>>,
-    /// `#p`: public keys, one of which a `p` tag must reference.
-    pub p_tags: Option<BTreeSet<[u8; 32]>>,
-    /// Other single-letter tag names to accepted values, written as `#x`
-    /// fields.
+    /// Single-letter tag names to accepted values, written as `#x` fields.
+    /// The values of `#e` and `#p` are strings too, compared as written, so a
+    /// filter from the wild parses even when they are not lowercase hex.
     pub tags: BTreeMap<TagName, BTreeSet<String>>,
     /// Earliest accepted created_at, inclusive.
     pub since: Option<i64>,
@@ -417,23 +426,19 @@ pub struct Filter {
     pub search: Option<String>,
 }
 
-/// The name of a single-letter tag condition in a [`Filter`]: an ASCII letter
-/// other than `e` and `p`.
-///
-/// The values of `#e` and `#p` conditions are event IDs and public keys, so
-/// they are bytes in [`Filter::e_tags`] and [`Filter::p_tags`], and every
-/// filter encodes to fields that parsing accepts.
+/// The name of a single-letter tag condition in a [`Filter`]: one ASCII
+/// letter, so every filter encodes to `#x` fields that parsing accepts.
 ///
 /// ```
 /// use nostrwire::{Filter, TagName};
 ///
 /// let mut filter = Filter::default();
-/// filter.tags.insert(TagName::new("t").unwrap(), ["rust".into()].into());
-/// filter.e_tags = Some([[0xab; 32]].into());
-/// let e = "ab".repeat(32);
-/// assert_eq!(filter.to_json(), format!(r##"{{"#e":["{e}"],"#t":["rust"]}}"##));
-/// for invalid in ["e", "p", "ab", "#t", "1", ""] {
+/// filter.tags.insert("t".parse().unwrap(), ["rust".into()].into());
+/// filter.tags.insert(TagName::new("e").unwrap(), ["ab".into()].into());
+/// assert_eq!(filter.to_json(), r##"{"#e":["ab"],"#t":["rust"]}"##);
+/// for invalid in ["ab", "#t", "1", ""] {
 ///     assert!(TagName::new(invalid).is_err());
+///     assert!(invalid.parse::<TagName>().is_err());
 /// }
 /// ```
 ///
@@ -443,23 +448,15 @@ pub struct Filter {
 /// let mut filter = nostrwire::Filter::default();
 /// filter.tags.insert("ab".to_owned(), ["x".to_owned()].into());
 /// ```
-///
-/// and `#e` values are not text:
-///
-/// ```compile_fail,E0277
-/// let mut filter = nostrwire::Filter::default();
-/// filter.e_tags = Some(["abc".to_owned()].into());
-/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TagName(u8);
 
 impl TagName {
-    /// Check that `name` is one ASCII letter other than `e` and `p`.
-    /// Otherwise return [`ParseError::UnknownFilterField`], as parsing does
-    /// for such a field after the `#`.
+    /// Check that `name` is one ASCII letter. Otherwise return
+    /// [`ParseError::UnknownFilterField`], as parsing does for such a field
+    /// after the `#`.
     pub fn new(name: &str) -> Result<Self, ParseError> {
         match name.as_bytes() {
-            [b'e' | b'p'] => Err(ParseError::UnknownFilterField),
             &[letter] if letter.is_ascii_alphabetic() => Ok(Self(letter)),
             _ => Err(ParseError::UnknownFilterField),
         }
@@ -471,6 +468,15 @@ impl TagName {
     }
 }
 
+impl core::str::FromStr for TagName {
+    type Err = ParseError;
+
+    /// Check the name as [`TagName::new`] does.
+    fn from_str(name: &str) -> Result<Self, ParseError> {
+        Self::new(name)
+    }
+}
+
 impl fmt::Display for TagName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
@@ -479,36 +485,44 @@ impl fmt::Display for TagName {
 
 /// The filters of a `REQ` or `COUNT`: at least one, as NIP-01 requires.
 ///
-/// An array of filters converts with `into`, and an empty array fails when the
-/// program is built (`cargo check` does not report it). [`Filters::try_from`]
-/// checks a list built at run time:
+/// One filter converts with `into`, and [`Filters::new`] takes a first filter
+/// and any others, so neither can be empty. [`Filters::try_from`] checks a
+/// list built at run time:
 ///
 /// ```
 /// use nostrwire::{ClientMessage, Filter, Filters, SubscriptionId};
 ///
 /// let id = SubscriptionId::new("q").unwrap();
-/// let req = ClientMessage::req(id, [Filter::default(), Filter::default()]);
-/// assert_eq!(req.to_json(), r#"["REQ","q",{},{}]"#);
+/// let req = ClientMessage::req(id.clone(), Filter::default());
+/// assert_eq!(req.to_json(), r#"["REQ","q",{}]"#);
+/// let both = Filters::new(Filter::default(), [Filter::default()]);
+/// assert_eq!(ClientMessage::req(id, both).to_json(), r#"["REQ","q",{},{}]"#);
 /// assert_eq!(Filters::try_from(vec![Filter::default()]).unwrap().len(), 1);
 /// assert!(Filters::try_from(Vec::new()).is_err());
 /// ```
 ///
-/// A request without filters does not compile:
+/// A list of filters is not `Filters`, because it may be empty:
 ///
-/// ```compile_fail,E0080
-/// use nostrwire::{ClientMessage, SubscriptionId};
+/// ```compile_fail,E0277
+/// use nostrwire::{ClientMessage, Filter, SubscriptionId};
 ///
 /// let id = SubscriptionId::new("q").unwrap();
-/// let req = ClientMessage::req(id, []);
+/// let req = ClientMessage::req(id, Vec::<Filter>::new());
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Filters(Vec<Filter>);
 
-impl<const N: usize> From<[Filter; N]> for Filters {
-    /// Take the filters of a non-empty array. An empty array fails to build.
-    fn from(filters: [Filter; N]) -> Self {
-        const { assert!(N > 0, "a REQ or COUNT needs at least one filter") };
-        Self(filters.into())
+impl Filters {
+    /// The filter `first` followed by `rest`.
+    pub fn new(first: Filter, rest: impl IntoIterator<Item = Filter>) -> Self {
+        Self(core::iter::once(first).chain(rest).collect())
+    }
+}
+
+impl From<Filter> for Filters {
+    /// Take one filter.
+    fn from(filter: Filter) -> Self {
+        Self(vec![filter])
     }
 }
 
@@ -574,11 +588,6 @@ impl Filter {
                 tag.name() == name && tag.values().first().is_some_and(|value| accept(value))
             })
         };
-        let referenced = |name, keys: &BTreeSet<[u8; 32]>| {
-            tagged(name, &|value| {
-                unhex(value).is_some_and(|key| keys.contains(&key))
-            })
-        };
         self.ids.as_ref().is_none_or(|ids| ids.contains(&event.id))
             && self
                 .authors
@@ -590,11 +599,6 @@ impl Filter {
                 .is_none_or(|kinds| kinds.contains(&event.kind))
             && self.since.is_none_or(|since| event.created_at >= since)
             && self.until.is_none_or(|until| event.created_at <= until)
-            && self.e_tags.as_ref().is_none_or(|ids| referenced("e", ids))
-            && self
-                .p_tags
-                .as_ref()
-                .is_none_or(|keys| referenced("p", keys))
             && self
                 .tags
                 .iter()
@@ -655,19 +659,7 @@ impl Filter {
             }
             out.push(']');
         }
-        // Tag fields in letter order, with `#e` and `#p` among the others.
-        let mut tags = self.tags.iter().peekable();
-        for (letter, keys) in [(b'e', &self.e_tags), (b'p', &self.p_tags)] {
-            while let Some((name, values)) = tags.next_if(|(name, _)| name.0 < letter) {
-                field(out, &format!("#{name}"));
-                write_strings(out, values);
-            }
-            if let Some(keys) = keys {
-                field(out, &format!("#{}", char::from(letter)));
-                hex_list(out, keys);
-            }
-        }
-        for (name, values) in tags {
+        for (name, values) in &self.tags {
             field(out, &format!("#{name}"));
             write_strings(out, values);
         }
@@ -702,8 +694,6 @@ impl Filter {
                 "until" => filter.until = Some(value.integer()?),
                 "limit" => filter.limit = Some(value.integer()?),
                 "search" => filter.search = Some(value.string()?.to_owned()),
-                "#e" => filter.e_tags = Some(parse_set(value, parse_hex)?),
-                "#p" => filter.p_tags = Some(parse_set(value, parse_hex)?),
                 _ => {
                     let name = name
                         .strip_prefix('#')

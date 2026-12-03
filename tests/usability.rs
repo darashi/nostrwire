@@ -100,30 +100,44 @@ fn filters_match_nip01_conditions_and_leave_search_to_the_relay() {
 }
 
 #[test]
-fn e_and_p_conditions_match_referenced_ids_in_lowercase_hex() {
+fn e_and_p_conditions_match_identical_tag_strings() {
     let mut note = event(0);
-    let (referenced, key) = ([0xab; 32], [0xcd; 32]);
-    note.tags.push(Tag::new("e", [hex::encode(&referenced)]));
-    note.tags
-        .push(Tag::new("p", [hex::encode(&key).to_uppercase()]));
-    let e = hex::encode(&referenced);
-    let p = hex::encode(&key);
+    let e = hex::encode(&[0xab; 32]);
+    let p = hex::encode(&[0xcd; 32]);
+    note.tags.push(Tag::new("e", [e.as_str()]));
+    note.tags.push(Tag::new("p", [p.to_uppercase()]));
+    note.tags.push(Tag::new("e", ["not hex"]));
     for (json, expected) in [
         (format!(r##"{{"#e":["{e}"]}}"##), true),
         (format!(r##"{{"#e":["{}","{e}"]}}"##, "0".repeat(64)), true),
         (format!(r##"{{"#e":["{}"]}}"##, "0".repeat(64)), false),
+        (format!(r##"{{"#e":["{}"]}}"##, e.to_uppercase()), false),
         (r##"{"#e":[]}"##.to_owned(), false),
-        // NIP-01 keys are lowercase, so an uppercase tag value never matches.
+        (r##"{"#e":["not hex"]}"##.to_owned(), true),
+        (r##"{"#e":["not"]}"##.to_owned(), false),
+        // Values are compared as written, in either case.
         (format!(r##"{{"#p":["{p}"]}}"##), false),
+        (format!(r##"{{"#p":["{}"]}}"##, p.to_uppercase()), true),
         (format!(r##"{{"#e":["{e}"],"#t":["rust"]}}"##), true),
         (format!(r##"{{"#e":["{e}"],"#t":["go"]}}"##), false),
     ] {
         assert_eq!(filter(&json).matches(&note), expected, "{json}");
     }
-    let mut by_key = Filter::default();
-    by_key.p_tags = Some([key].into());
-    note.tags.push(Tag::new("p", [p]));
-    assert!(by_key.matches(&note));
+}
+
+#[test]
+fn tag_conditions_look_only_at_the_first_value() {
+    let mut note = event(0);
+    let id = hex::encode(&[0xab; 32]);
+    note.tags = vec![Tag::new("e", ["x", &id]), Tag::new("t", ["x", "rust"])];
+    for json in [
+        format!(r##"{{"#e":["{id}"]}}"##),
+        r##"{"#t":["rust"]}"##.to_owned(),
+    ] {
+        assert!(!filter(&json).matches(&note), "{json}");
+    }
+    note.tags = vec![Tag::new("e", [&id, "x"]), Tag::new("t", ["rust", "x"])];
+    assert!(filter(&format!(r##"{{"#e":["{id}"],"#t":["rust"]}}"##)).matches(&note));
 }
 
 #[test]
@@ -314,7 +328,6 @@ fn deflate_is_negotiated_only_when_enabled_and_offered() {
         "permessage-deflate; server_max_window_bits, permessage-deflate",
         "permessage-deflate; client_max_window_bits=08, permessage-deflate",
         "permessage-deflate; server_max_window_bits=+9, permessage-deflate",
-        "permessage-deflate; client_max_window_bits=+9, permessage-deflate",
         "permessage-deflate; unknown, permessage-deflate",
         "permessage-deflate; client_no_context_takeover; client_no_context_takeover, permessage-deflate",
     ] {
@@ -324,10 +337,12 @@ fn deflate_is_negotiated_only_when_enabled_and_offered() {
             "{offer}"
         );
     }
-    assert_eq!(
-        header(deflate(), "permessage-deflate; server_max_window_bits=7"),
-        None
-    );
+    for offer in [
+        "permessage-deflate; server_max_window_bits=7",
+        "permessage-deflate; client_max_window_bits=+9",
+    ] {
+        assert_eq!(header(deflate(), offer), None, "{offer}");
+    }
 }
 
 fn fixture(text: &str) -> Vec<(Vec<u8>, String)> {

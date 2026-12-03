@@ -21,23 +21,26 @@ pub enum ParseError {
     InvalidInteger,
     /// A required event field is absent.
     MissingField(&'static str),
-    /// An ID, public key, signature or `#e`/`#p` value is not lowercase hex of
-    /// the expected length, or the `hll` of a NIP-45 count is not hex, in
-    /// either case, of 256 bytes.
+    /// An event's ID, public key or signature, or a filter's `ids` or
+    /// `authors` value, is not lowercase hex of the expected length.
     InvalidHex,
+    /// The `hll` of a NIP-45 count is not 256 bytes of hex, in either case.
+    InvalidHll,
     /// An event tag has no elements.
     EmptyTag,
     /// A subscription ID is empty or longer than 64 characters.
     InvalidSubscriptionId,
     /// A `REQ` or `COUNT` has no filters.
     NoFilters,
+    /// A NIP-77 Negentropy message is not hex, in either case, with an even
+    /// number of digits.
+    InvalidNegentropyHex,
     /// A NIP-77 Negentropy message is empty, so it lacks its version byte.
     EmptyNegentropyMessage,
     /// An `AUTH` message carries an event whose kind is not 22242.
     NotAuthEvent,
     /// A filter contains a field that NIP-01 does not define, or a
-    /// [`TagName`](crate::TagName) is not one ASCII letter other than `e` and
-    /// `p`.
+    /// [`TagName`](crate::TagName) is not one ASCII letter.
     UnknownFilterField,
     /// The message is valid JSON with the wrong overall shape. The reason
     /// describes the expected shape.
@@ -52,9 +55,11 @@ impl fmt::Display for ParseError {
             Self::InvalidInteger => f.write_str("integer out of range or invalid"),
             Self::MissingField(name) => write!(f, "missing event field {name}"),
             Self::InvalidHex => f.write_str("invalid lowercase hex or length"),
+            Self::InvalidHll => f.write_str("expected 256 hex-encoded hll registers"),
             Self::EmptyTag => f.write_str("empty event tag"),
             Self::InvalidSubscriptionId => f.write_str("invalid subscription ID"),
             Self::NoFilters => f.write_str("expected at least one filter"),
+            Self::InvalidNegentropyHex => f.write_str("invalid hex-encoded Negentropy message"),
             Self::EmptyNegentropyMessage => {
                 f.write_str("expected a non-empty hex-encoded Negentropy message")
             }

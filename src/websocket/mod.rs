@@ -194,7 +194,8 @@ fn next_mask(seed: &[u8; 32]) -> [u8; 4] {
 }
 
 // Encodes outgoing frames for one role. The public `relay::Encoder` and
-// `client::Encoder` wrap it, so a message cannot be framed for the wrong role.
+// `client::Encoder` wrap it, so `to_frame` cannot frame a message for the
+// wrong role.
 // Each message is compressed on its own, without referring to earlier ones.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Encoder {
