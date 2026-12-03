@@ -281,6 +281,17 @@ impl Encoder {
     }
 }
 
+/// The encoder and open-phase session for a connection whose handshake
+/// agreed to `deflate`, or to no compression.
+pub(crate) fn open(encoder: Encoder, deflate: Option<http::Deflate>) -> (Encoder, Session) {
+    let inflate = deflate.as_ref().map(|d| d.inflate_keeps_window);
+    let encoder = match deflate {
+        Some(deflate) => encoder.compressing(deflate.window_bits),
+        None => encoder,
+    };
+    (encoder, Session::new(encoder, inflate))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

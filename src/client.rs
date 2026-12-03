@@ -232,16 +232,43 @@ impl Connection {
         })
     }
 
+    /// The `Sec-WebSocket-Extensions` value that offers permessage-deflate,
+    /// for a host that performs the HTTP upgrade itself and then calls
+    /// [`Connection::upgraded_with_deflate`].
+    pub const DEFLATE_OFFER: &str = "permessage-deflate; client_max_window_bits";
+
     /// Start framing after an HTTP upgrade handled by the host, without
     /// compression. [`Connection::request`] is then empty.
     pub fn upgraded(seed: [u8; 32]) -> Self {
+        Self::open(seed, None)
+    }
+
+    /// Start framing after an HTTP upgrade handled by the host whose request
+    /// offered [`Connection::DEFLATE_OFFER`]. `agreed` is the response's
+    /// `Sec-WebSocket-Extensions` values joined with commas, empty when there
+    /// are none, which leaves the connection uncompressed. An answer that
+    /// does not fit the offer returns the error to close the connection with.
+    ///
+    /// ```
+    /// use nostrwire::client::Connection;
+    ///
+    /// let connection = Connection::upgraded_with_deflate([7; 32], "permessage-deflate").unwrap();
+    /// assert!(connection.encoder().compresses());
+    /// assert!(Connection::upgraded_with_deflate([7; 32], "x-other").is_err());
+    /// ```
+    pub fn upgraded_with_deflate(seed: [u8; 32], agreed: &str) -> Result<Self, ProtocolError> {
+        Ok(Self::open(seed, extensions(agreed.split(','), true)?))
+    }
+
+    fn open(seed: [u8; 32], deflate: Option<Deflate>) -> Self {
+        let (encoder, session) = websocket::open(websocket::Encoder::client(seed), deflate);
         Self {
-            state: State::Open(Session::new(websocket::Encoder::client(seed), None)),
+            state: State::Open(session),
             limits: Limits::default(),
             offer_deflate: false,
             seed,
             target: None,
-            encoder: Encoder(websocket::Encoder::client(seed)),
+            encoder: Encoder(encoder),
         }
     }
 
@@ -277,9 +304,9 @@ impl Connection {
             return Vec::new();
         };
         let extensions = if self.offer_deflate {
-            "Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n"
+            format!("Sec-WebSocket-Extensions: {}\r\n", Self::DEFLATE_OFFER)
         } else {
-            ""
+            String::new()
         };
         format!(
             "GET {} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\n{extensions}\r\n",
@@ -344,11 +371,9 @@ impl Connection {
                     continue;
                 }
                 Ok(Response::Opened(headers, deflate)) => {
-                    let inflate = deflate.as_ref().map(|d| d.inflate_keeps_window);
-                    if let Some(deflate) = deflate {
-                        self.encoder = Encoder(self.encoder.0.compressing(deflate.window_bits));
-                    }
-                    self.state = State::Open(Session::new(self.encoder.0, inflate));
+                    let (encoder, session) = websocket::open(self.encoder.0, deflate);
+                    self.encoder = Encoder(encoder);
+                    self.state = State::Open(session);
                     Received::Opened { headers }
                 }
                 Ok(Response::Refused(status, headers)) => {
@@ -450,18 +475,29 @@ fn response(head: &[u8], key: &str, offered_deflate: bool) -> Result<Response, P
     if values("sec-websocket-protocol").next().is_some() {
         return Err(fail("unexpected Sec-WebSocket-Protocol"));
     }
+    let elements = values("sec-websocket-extensions").flat_map(|value| value.split(','));
+    let deflate = extensions(elements, offered_deflate)?;
+    Ok(Response::Opened(headers, deflate))
+}
+
+// The relay's answer in Sec-WebSocket-Extensions list elements: nothing, or
+// permessage-deflate when we offered it.
+fn extensions<'a>(
+    elements: impl Iterator<Item = &'a str>,
+    offered_deflate: bool,
+) -> Result<Option<Deflate>, ProtocolError> {
     // RFC 9110 section 5.6.1.2: recipients ignore empty list elements.
-    let extensions: Vec<_> = values("sec-websocket-extensions")
-        .flat_map(|value| value.split(','))
+    let elements: Vec<_> = elements
         .filter(|element| !element.trim_matches([' ', '\t']).is_empty())
         .collect();
-    let deflate = match extensions[..] {
-        [] => None,
-        _ if !offered_deflate => return Err(fail("unexpected Sec-WebSocket-Extensions")),
-        [element] => Some(agreed(element).ok_or(fail("invalid Sec-WebSocket-Extensions"))?),
-        _ => return Err(fail("invalid Sec-WebSocket-Extensions")),
-    };
-    Ok(Response::Opened(headers, deflate))
+    match elements[..] {
+        [] => Ok(None),
+        _ if !offered_deflate => Err(fail("unexpected Sec-WebSocket-Extensions")),
+        [element] => Ok(Some(
+            agreed(element).ok_or(fail("invalid Sec-WebSocket-Extensions"))?,
+        )),
+        _ => Err(fail("invalid Sec-WebSocket-Extensions")),
+    }
 }
 
 // The relay's answer to our permessage-deflate offer: one extension element

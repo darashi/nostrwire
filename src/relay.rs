@@ -22,10 +22,24 @@ use crate::websocket::{self, Event, Limits, OPCODE_PING, ProtocolError, Session}
 use crate::{ClientMessage, ParseError, Rejection, RelayMessage};
 use core::fmt;
 
-const DEFAULT_HTTP_GET_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\n\
+const GET_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\n\
     Content-Type: text/plain; charset=utf-8\r\n\
     Connection: close\r\n\r\n\
     Please use a Nostr client to connect.";
+const HEAD_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\n\
+    Content-Type: text/plain; charset=utf-8\r\n\
+    Connection: close\r\n\r\n";
+// NIP-11 asks relays to accept CORS requests, so a preflight succeeds.
+const OPTIONS_RESPONSE: &[u8] = b"HTTP/1.1 204 No Content\r\n\
+    Allow: GET, HEAD, OPTIONS\r\n\
+    Access-Control-Allow-Origin: *\r\n\
+    Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n\
+    Access-Control-Allow-Headers: *\r\n\
+    Connection: close\r\n\r\n";
+const OTHER_RESPONSE: &[u8] = b"HTTP/1.1 405 Method Not Allowed\r\n\
+    Allow: GET, HEAD, OPTIONS\r\n\
+    Connection: close\r\n\
+    Content-Length: 0\r\n\r\n";
 const BAD: &str = "400 Bad Request";
 
 /// One result of decoding bytes read from a client socket.
@@ -61,16 +75,21 @@ pub enum Received {
         /// The request target, such as `/` or `/nostr?token=x`, including any query.
         path: String,
     },
-    /// An ordinary HTTP GET, such as a NIP-11 request. Write an HTTP response
-    /// and close the socket.
-    HttpGet {
+    /// An ordinary HTTP request without a body, such as a NIP-11 GET or a
+    /// CORS preflight. Write an HTTP response and close the socket.
+    HttpRequest {
+        /// The method, such as `GET`, `HEAD` or `OPTIONS`, as sent.
+        method: String,
         /// Lowercase header names and their values in request order. Value
         /// bytes that are not UTF-8, which HTTP allows, become U+FFFD.
         headers: Vec<(String, String)>,
         /// The request target, including any query.
         path: String,
-        /// A ready-to-send 200 OK response with the text "Please use a Nostr
-        /// client to connect."
+        /// A ready-to-send response for the method: 200 OK with the text
+        /// "Please use a Nostr client to connect." for `GET`, the same
+        /// headers without the text for `HEAD`, 204 with CORS headers
+        /// allowing any origin for `OPTIONS`, as NIP-11 asks, and 405 Method
+        /// Not Allowed for other methods.
         default_response: &'static [u8],
     },
     /// Write these bytes (a Pong) and continue.
@@ -136,7 +155,7 @@ enum State {
 }
 
 /// Decodes socket input for one relay-side connection. Create one per
-/// client. The default accepts HTTP/1.1 GET requests for `/`, with or
+/// client. The default accepts HTTP/1.1 requests for `/`, with or
 /// without a query, answers other paths with 404 and does not accept
 /// compression. Configure it before supplying any input. The caller owns the
 /// socket and performs all I/O.
@@ -164,8 +183,35 @@ impl Connection {
     /// Start framing after an HTTP upgrade handled by the host, without
     /// compression.
     pub fn upgraded() -> Self {
+        Self::open(None)
+    }
+
+    /// Start framing after an HTTP upgrade handled by the host, agreeing to
+    /// the client's permessage-deflate offer when it has an acceptable one.
+    /// `offer` is the request's `Sec-WebSocket-Extensions` values joined with
+    /// commas, empty when there are none. The returned value, when present,
+    /// goes in the 101 response as `Sec-WebSocket-Extensions`; without it the
+    /// connection does not compress.
+    ///
+    /// ```
+    /// use nostrwire::relay::Connection;
+    ///
+    /// let offer = "permessage-deflate; client_max_window_bits";
+    /// let (connection, extensions) = Connection::upgraded_with_deflate(offer);
+    /// assert_eq!(extensions.as_deref(), Some("permessage-deflate"));
+    /// assert!(connection.encoder().compresses());
+    /// assert_eq!(Connection::upgraded_with_deflate("").1, None);
+    /// ```
+    pub fn upgraded_with_deflate(offer: &str) -> (Self, Option<String>) {
+        let (deflate, extensions) = negotiate(offer).unzip();
+        (Self::open(deflate), extensions)
+    }
+
+    fn open(deflate: Option<Deflate>) -> Self {
+        let (encoder, session) = websocket::open(websocket::Encoder::relay(), deflate);
         Self {
-            state: State::Open(Session::new(websocket::Encoder::relay(), None)),
+            state: State::Open(session),
+            encoder: Encoder(encoder),
             ..Self::default()
         }
     }
@@ -185,7 +231,7 @@ impl Connection {
     }
 
     /// Accept any request target that starts with `/`. Inspect `path` in
-    /// [`Received::Opened`] or [`Received::HttpGet`] to route or reject the
+    /// [`Received::Opened`] or [`Received::HttpRequest`] to route or reject the
     /// request.
     pub fn with_any_path(self) -> Self {
         Self {
@@ -218,11 +264,9 @@ impl Connection {
                 self.state = State::Closed;
                 Some(match result {
                     Ok((received @ Received::Opened { .. }, deflate)) => {
-                        let inflate = deflate.as_ref().map(|d| d.inflate_keeps_window);
-                        if let Some(deflate) = deflate {
-                            self.encoder = Encoder(self.encoder.0.compressing(deflate.window_bits));
-                        }
-                        self.state = State::Open(Session::new(self.encoder.0, inflate));
+                        let (encoder, session) = websocket::open(self.encoder.0, deflate);
+                        self.encoder = Encoder(encoder);
+                        self.state = State::Open(session);
                         received
                     }
                     Ok((received, _)) => received,
@@ -360,18 +404,20 @@ fn handshake(
     let path = match request.as_slice() {
         // The target becomes `path`, so it holds no control characters, not
         // even the HTAB that split_head allows in the line.
-        ["GET", target, "HTTP/1.1"] if target.bytes().any(|c| c.is_ascii_control()) => {
+        [method, _, "HTTP/1.1"] if !http::token(method.as_bytes()) => return Err(BAD),
+        [_, target, "HTTP/1.1"] if target.bytes().any(|c| c.is_ascii_control()) => {
             return Err(BAD);
         }
-        ["GET", target, "HTTP/1.1"] if target.starts_with('/') => {
+        [_, target, "HTTP/1.1"] if target.starts_with('/') => {
             if !path_matches(rule, target) {
                 return Err("404 Not Found");
             }
             target.to_string()
         }
-        ["GET", _, "HTTP/1.1"] => return Err("404 Not Found"),
+        [_, _, "HTTP/1.1"] => return Err("404 Not Found"),
         _ => return Err(BAD),
     };
+    let method = request[0];
     let (mut connection, mut upgrade) = (false, false);
     let (mut host, mut key, mut version) = (None, None, None);
     let mut extensions = String::new();
@@ -400,16 +446,24 @@ fn handshake(
             .iter()
             .any(|(name, _)| name == "upgrade" || name.starts_with("sec-websocket-"));
     if !upgrading {
+        let default_response = match method {
+            "GET" => GET_RESPONSE,
+            "HEAD" => HEAD_RESPONSE,
+            "OPTIONS" => OPTIONS_RESPONSE,
+            _ => OTHER_RESPONSE,
+        };
         return Ok((
-            Received::HttpGet {
+            Received::HttpRequest {
+                method: method.to_string(),
                 headers,
                 path,
-                default_response: DEFAULT_HTTP_GET_RESPONSE,
+                default_response,
             },
             None,
         ));
     }
-    if !connection || !upgrade {
+    // RFC 6455 section 4.1: the opening handshake is a GET request.
+    if method != "GET" || !connection || !upgrade {
         return Err(BAD);
     }
     let key = key.filter(|k| websocket::valid_key(k)).ok_or(BAD)?;

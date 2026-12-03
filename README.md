@@ -68,10 +68,10 @@ Create one `nostrwire::relay::Connection::default()` per client socket.
 
 | `nostrwire::relay::Received` | Application action |
 | --- | --- |
-| `Message { message, text }` | Handle the decoded `ClientMessage`, including authentication, count, and reconciliation requests. `text` is the message as received, for storage that takes event JSON as is. |
+| `Message { message, text }` | Handle the decoded `ClientMessage`, including authentication, count, and reconciliation requests. `text` is the message as received. For an `EVENT`, `ClientMessage::event_json_of(&text)` returns the event object as written, for storage that takes event JSON as is. |
 | `Invalid { reply, error, text }` | The Nostr message `text` was malformed. Write `reply.to_frame(connection.encoder())` to send the error response. The `ParseError` names the problem. |
 | `Opened { response, headers, path }` | Write the HTTP upgrade response, then continue. The headers include proxy fields such as `x-forwarded-for`. From now on, encode outgoing messages with `connection.encoder()`. |
-| `HttpGet { headers, path, default_response }` | For an ordinary GET, such as a NIP-11 request with `Accept: application/nostr+json`, write the default response or choose an HTTP response using the headers, then close the socket. |
+| `HttpRequest { method, headers, path, default_response }` | For an ordinary request without a body, such as a NIP-11 `GET` with `Accept: application/nostr+json`, write the default response or choose an HTTP response using the method and headers, then close the socket. The default answers `GET` and `HEAD` with a short text, a CORS preflight (`OPTIONS`) with headers that allow any origin, as NIP-11 asks, and other methods with 405. |
 | `Write(bytes)` | Write these bytes (a Pong), then continue. |
 | `WriteAndClose(bytes)` | Write these bytes (an HTTP error or the echo of the client's Close), then close the socket. The bytes are empty when the client answers a Close you sent. |
 | `Failed { error, bytes }` | The client broke the WebSocket protocol. Write the Close frame in `bytes`, which carries `error.code`, then close the socket. The bytes are empty when you already sent a Close. |
@@ -80,7 +80,7 @@ At EOF, call `connection.receive_eof()`. Write any bytes it returns before closi
 
 ### Send to a client
 
-Call `to_frame(encoder)` on a `RelayMessage`. The encoder compresses the frame when the client agreed to permessage-deflate. Constructors such as `RelayMessage::ok`, `eose`, `closed`, `notice` and `count` leave the optional fields empty, and `RelayMessage::event` takes an `Event` or an `Arc<Event>`. Replies take the `SubscriptionId` from the client's request, which was checked when it was parsed.
+Call `to_frame(encoder)` on a `RelayMessage`. The encoder compresses the frame when the client agreed to permessage-deflate. Constructors such as `RelayMessage::ok`, `eose`, `closed`, `notice` and `count` leave the optional fields empty, and `RelayMessage::event` takes an `Event` or an `Arc<Event>`. Replies take the `SubscriptionId` from the client's request, which was checked when it was parsed. For storage that keeps events as JSON, `RelayMessage::event_json(&id, stored)` builds the `EVENT` without parsing the event again; frame it with `encoder.text`. It escapes the ID but trusts `stored` to be an event that was parsed before it was stored.
 
 ```rust
 use std::io::{self, Write};
@@ -114,10 +114,10 @@ let connection = relay::Connection::default()
 | --- | --- | --- |
 | `with_limits` | 16 KiB of HTTP request headers, 1 MiB per incoming message | Larger requests get 400, and larger messages close the connection with 1009. With compression, the message limit applies to the decompressed size. |
 | `with_path` | `/` | Accept the upgrade and ordinary GETs at this path, ignoring any query. Other paths get 404. |
-| `with_any_path` | | Accept every path that starts with `/`. Route or reject by the `path` in `Opened` or `HttpGet`. |
+| `with_any_path` | | Accept every path that starts with `/`. Route or reject by the `path` in `Opened` or `HttpRequest`. |
 | `with_deflate` | Off | Accept a permessage-deflate (RFC 7692) offer. Compressed incoming messages are decompressed transparently, and `connection.encoder()` compresses outgoing frames without referring to earlier messages. |
 
-When the application handles the HTTP upgrade itself, use `relay::Connection::upgraded()` instead. That connection does not use compression.
+When the application handles the HTTP upgrade itself, for example in an HTTP server framework, use `relay::Connection::upgraded()` instead, which does not compress. To compress, pass the request's `Sec-WebSocket-Extensions` values to `relay::Connection::upgraded_with_deflate(offer)`, and send the value it returns as `Sec-WebSocket-Extensions` in the 101 response.
 
 ## Client
 
@@ -131,7 +131,7 @@ The `seed` is 32 secret random bytes, fresh for each connection. A client must m
 
 | `nostrwire::client::Received` | Application action |
 | --- | --- |
-| `Message { message, text }` | Handle the decoded `RelayMessage`. Call `Event::verify` on events from relays you do not trust. `text` is the message as received. |
+| `Message { message, text }` | Handle the decoded `RelayMessage`. Call `Event::verify` on events from relays you do not trust. `text` is the message as received, and `RelayMessage::event_json_of(&text)` returns the event object of an `EVENT`. |
 | `Invalid { error, text }` | The relay sent a malformed or unknown message `text`. The `ParseError` names the problem. The connection stays open. |
 | `Opened { headers }` | The relay accepted the upgrade. From now on, encode outgoing messages with `connection.encoder()`. |
 | `Refused { status, headers }` | The relay answered with a final HTTP status other than 101, such as 404 or a redirect with a `location` header. Close the socket. Interim 1xx responses before it, such as 103 Early Hints, are skipped. |
@@ -168,7 +168,7 @@ To end a connection, write `connection.close(1000, "")?` and keep reading until 
 | `with_limits` | 16 KiB of HTTP response headers, 1 MiB per incoming message | Longer response headers, counting any interim 1xx responses before them, fail the upgrade, and larger messages close the connection with 1009. With compression, the message limit applies to the decompressed size. |
 | `with_deflate` | Off | Offer permessage-deflate with `client_max_window_bits`. When the relay agrees, incoming messages are decompressed transparently and outgoing frames are compressed. |
 
-When the application performs the HTTP upgrade itself, use `client::Connection::upgraded(seed)`. Its `request()` is empty and it does not use compression.
+When the application performs the HTTP upgrade itself, use `client::Connection::upgraded(seed)`. Its `request()` is empty and it does not compress. To compress, offer `client::Connection::DEFLATE_OFFER` as `Sec-WebSocket-Extensions` in the request and pass the response's values to `client::Connection::upgraded_with_deflate(seed, agreed)`.
 
 ## Sign events
 
@@ -212,7 +212,7 @@ When using a WebSocket implementation that handles text messages, use the JSON f
 
 ## Match events and IDs
 
-`Filter::matches(&event)` checks the NIP-01 conditions: IDs, authors, kinds, `since`, `until` and single-letter tags. It ignores `limit`, which applies to the initial query, and `search`, whose meaning NIP-50 leaves to the relay. A `REQ` matches an event when any of its filters does. `Filter::tags` maps a `TagName`, one ASCII letter, to the accepted values, and an event matches when one of its tags with that name has an accepted first value. The values of `#e` and `#p` are strings like any other, compared as written, so filters from the wild parse even when they are not lowercase hex. `ids` and `authors` are bytes and must be lowercase hex. `Filter::to_json` encodes the tag conditions as `"#t":[...]` fields in letter order, and `Filter::from_json` decodes them.
+`Filter::matches(&event)` checks the NIP-01 conditions: IDs, authors, kinds, `since`, `until` and single-letter tags. It ignores `limit`, which applies to the initial query, and `search`, whose meaning NIP-50 leaves to the relay. A `REQ` matches an event when any of its filters does, which `Filters::matches(&event)` checks. A relay can adjust a request's filters in place through `filters.iter_mut()`, for example to cap `limit`, and `Filters::to_json` encodes them as the JSON array that storage often takes. `Filter::tags` maps a `TagName`, one ASCII letter, to the accepted values, and an event matches when one of its tags with that name has an accepted first value. The values of `#e` and `#p` are strings like any other, compared as written, so filters from the wild parse even when they are not lowercase hex. `ids` and `authors` are bytes and must be lowercase hex. `Filter::to_json` encodes the tag conditions as `"#t":[...]` fields in letter order, and `Filter::from_json` decodes them. Parsing ignores fields that NIP-01 and NIP-50 do not define, including `#` fields whose name is not one letter, because clients send extensions that a relay may not know.
 
 `nostrwire::hex::encode` and `nostrwire::hex::decode::<32>` convert IDs, public keys and signatures to and from the lowercase hex that NIP-01 requires.
 

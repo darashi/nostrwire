@@ -256,7 +256,7 @@ fn paths_are_configurable_and_reported() {
         &mut connection,
         b"GET /info HTTP/1.1\r\nHost: x\r\nAccept: application/nostr+json\r\n\r\n",
     );
-    assert!(matches!(&received[..], [Received::HttpGet { path, .. }] if path == "/info"));
+    assert!(matches!(&received[..], [Received::HttpRequest { path, .. }] if path == "/info"));
 }
 
 #[test]

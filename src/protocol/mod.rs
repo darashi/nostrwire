@@ -429,6 +429,11 @@ fn negentropy(value: &Value) -> json::Result<NegentropyMessage> {
     NegentropyMessage::try_from(bytes)
 }
 
+/// Whether a raw JSON array element is the string `EVENT`, however escaped.
+fn is_event_command(element: &str) -> bool {
+    json::parse(element).is_ok_and(|value| value.string() == Ok("EVENT"))
+}
+
 fn parse_hex<const N: usize>(value: &Value) -> json::Result<[u8; N]> {
     unhex(value.string()?).ok_or(ParseError::InvalidHex)
 }
@@ -596,12 +601,12 @@ pub struct TagName(u8);
 
 impl TagName {
     /// Check that `name` is one ASCII letter. Otherwise return
-    /// [`ParseError::UnknownFilterField`], as parsing does for such a field
-    /// after the `#`.
+    /// [`ParseError::InvalidTagName`]. Parsing a filter ignores a `#` field
+    /// whose name this rejects, as it ignores other unknown fields.
     pub fn new(name: &str) -> Result<Self, ParseError> {
         match name.as_bytes() {
             &[letter] if letter.is_ascii_alphabetic() => Ok(Self(letter)),
-            _ => Err(ParseError::UnknownFilterField),
+            _ => Err(ParseError::InvalidTagName),
         }
     }
 
@@ -660,6 +665,48 @@ impl Filters {
     pub fn new(first: Filter, rest: impl IntoIterator<Item = Filter>) -> Self {
         Self(core::iter::once(first).chain(rest).collect())
     }
+
+    /// Whether any filter matches the event, as for a `REQ`.
+    pub fn matches(&self, event: &Event) -> bool {
+        self.0.iter().any(|filter| filter.matches(event))
+    }
+
+    /// Encode the filters as a JSON array, such as storage takes for a query.
+    ///
+    /// ```
+    /// use nostrwire::{Filter, Filters};
+    ///
+    /// let mut filters = Filters::new(Filter::default(), [Filter::default()]);
+    /// // Filters can be changed in place, but not removed.
+    /// for filter in filters.iter_mut() {
+    ///     filter.limit = Some(filter.limit.unwrap_or(100).min(500));
+    /// }
+    /// let json = filters.to_json();
+    /// assert_eq!(json, r#"[{"limit":100},{"limit":100}]"#);
+    /// assert_eq!(Filters::from_json(&json), Ok(filters));
+    /// ```
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("[");
+        for (i, filter) in self.0.iter().enumerate() {
+            if i != 0 {
+                out.push(',');
+            }
+            filter.write_json(&mut out);
+        }
+        out.push(']');
+        out
+    }
+
+    /// Decode a JSON array of filters. An empty array returns
+    /// [`ParseError::NoFilters`], as a request without filters does.
+    pub fn from_json(text: &str) -> Result<Self, ParseError> {
+        json::parse(text)?
+            .array()?
+            .iter()
+            .map(Filter::from_value)
+            .collect::<json::Result<Vec<_>>>()
+            .and_then(Self::try_from)
+    }
 }
 
 impl From<Filter> for Filters {
@@ -687,6 +734,13 @@ impl Deref for Filters {
 
     fn deref(&self) -> &[Filter] {
         &self.0
+    }
+}
+
+// A slice cannot change its length, so the filters stay non-empty.
+impl core::ops::DerefMut for Filters {
+    fn deref_mut(&mut self) -> &mut [Filter] {
+        &mut self.0
     }
 }
 
@@ -756,8 +810,10 @@ impl Filter {
         out
     }
 
-    /// Decode a NIP-01 JSON filter object, as found in a `REQ`. Unknown fields
-    /// return [`ParseError::UnknownFilterField`].
+    /// Decode a NIP-01 JSON filter object, as found in a `REQ`. Fields that
+    /// NIP-01 and NIP-50 do not define, including `#` fields whose name is not
+    /// one ASCII letter, are ignored with their values, because clients send
+    /// extensions that a relay may not know.
     pub fn from_json(text: &str) -> Result<Self, ParseError> {
         Self::from_value(&json::parse(text)?)
     }
@@ -838,10 +894,9 @@ impl Filter {
                 "limit" => filter.limit = Some(value.integer()?),
                 "search" => filter.search = Some(value.string()?.to_owned()),
                 _ => {
-                    let name = name
-                        .strip_prefix('#')
-                        .ok_or(ParseError::UnknownFilterField)?;
-                    let name = TagName::new(name)?;
+                    let Some(Ok(name)) = name.strip_prefix('#').map(TagName::new) else {
+                        continue;
+                    };
                     let values = parse_set(value, |v| v.string().map(str::to_owned))?;
                     filter.tags.insert(name, values);
                 }

@@ -842,3 +842,72 @@ fn the_relay_ignores_empty_extension_offer_elements() {
         assert!(relay.encoder().compresses());
     }
 }
+
+#[test]
+fn hosts_that_upgrade_themselves_still_agree_on_compression() {
+    // The relay host reads the offer from the request, the client host reads
+    // the answer from the response, and both connections compress.
+    for offer in [
+        client::Connection::DEFLATE_OFFER,
+        "x-unknown, permessage-deflate; client_no_context_takeover; server_max_window_bits=10",
+    ] {
+        let (mut relay, agreed) = relay::Connection::upgraded_with_deflate(offer);
+        let agreed = agreed.expect("an acceptable offer");
+        let mut client = client::Connection::upgraded_with_deflate([5; 32], &agreed).unwrap();
+        assert!(relay.encoder().compresses() && client.encoder().compresses());
+
+        // The same offer through the built-in handshake gets the same answer.
+        let request = format!(
+            "GET / HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Extensions: {offer}\r\n\r\n"
+        );
+        let mut handshaking = relay::Connection::default().with_deflate();
+        let [relay::Received::Opened { response, .. }] =
+            &relay_feed(&mut handshaking, request.as_bytes())[..]
+        else {
+            panic!("expected an upgrade");
+        };
+        let response = String::from_utf8(response.clone()).unwrap();
+        assert!(response.contains(&format!("\r\nSec-WebSocket-Extensions: {agreed}\r\n")));
+
+        let notice = RelayMessage::notice("x".repeat(300));
+        let frame = notice.to_frame(relay.encoder());
+        assert_eq!(frame[0], 0xc1, "compressed");
+        assert!(frame.len() < 100);
+        assert_eq!(
+            client_feed(&mut client, &frame),
+            [client::Received::Message {
+                text: notice.to_json(),
+                message: notice
+            }]
+        );
+        let req = ClientMessage::req(sid("s"), Filter::default());
+        let frame = req.to_frame(client.encoder());
+        assert_eq!(
+            relay_feed(&mut relay, &frame),
+            [relay::Received::Message {
+                text: req.to_json(),
+                message: req
+            }]
+        );
+    }
+    // Without an acceptable offer nothing is compressed.
+    for offer in [
+        "",
+        "x-unknown",
+        "permessage-deflate; server_max_window_bits=7",
+    ] {
+        let (relay, agreed) = relay::Connection::upgraded_with_deflate(offer);
+        assert_eq!(agreed, None, "{offer}");
+        assert!(!relay.encoder().compresses());
+    }
+    let plain = client::Connection::upgraded_with_deflate([5; 32], " , ").unwrap();
+    assert!(!plain.encoder().compresses());
+    for answer in [
+        "x-unknown",
+        "permessage-deflate, permessage-deflate",
+        "permessage-deflate; client_max_window_bits=16",
+    ] {
+        let error = client::Connection::upgraded_with_deflate([5; 32], answer).err();
+        assert_eq!(error.map(|e| e.code), Some(1002), "{answer}");
+    }
+}

@@ -36,7 +36,8 @@ pub(crate) fn read_head(
     None
 }
 
-fn header_name(name: &[u8]) -> bool {
+/// Whether `name` is an HTTP token, as header names and methods are.
+pub(crate) fn token(name: &[u8]) -> bool {
     !name.is_empty()
         && name
             .iter()
@@ -70,7 +71,7 @@ pub(crate) fn split_head(head: &[u8]) -> Option<(&[u8], Headers)> {
         .map(|line| {
             let colon = line.iter().position(|&c| c == b':')?;
             let (name, raw) = (&line[..colon], &line[colon + 1..]);
-            if !header_name(name) || has_control(raw) {
+            if !token(name) || has_control(raw) {
                 return None;
             }
             let value = raw.trim_ascii_start().trim_ascii_end();

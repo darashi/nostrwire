@@ -197,7 +197,7 @@ fn serve(socket: &mut TcpStream, relay: &Mutex<Relay>, id: usize) -> io::Result<
                 Received::WriteAndClose(bytes) | Received::Failed { bytes, .. } => {
                     return Ok(Some(bytes));
                 }
-                Received::HttpGet {
+                Received::HttpRequest {
                     default_response, ..
                 } => return Ok(Some(default_response.into())),
                 _ => return Ok(None),

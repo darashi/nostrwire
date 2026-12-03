@@ -119,9 +119,12 @@ fn filters_round_trip_through_json() {
         let json = filter.to_json();
         assert_eq!(Filter::from_json(&json), Ok(filter), "{json}");
     }
+    // Unknown fields are ignored with whatever value they hold.
+    let mut kinds = Filter::default();
+    kinds.kinds = Some([1].into());
     assert_eq!(
-        Filter::from_json(r#"{"kinds":[1],"x":2}"#),
-        Err(ParseError::UnknownFilterField)
+        Filter::from_json(r##"{"kinds":[1],"x":2,"#ab":{"y":[null]},"#1":[3]}"##),
+        Ok(kinds)
     );
     assert_eq!(
         Filter::from_json("[]"),
@@ -169,15 +172,15 @@ fn tag_conditions_encode_in_letter_order() {
 }
 
 #[test]
-fn tag_names_are_checked_like_filter_fields() {
+fn tag_names_are_one_letter_and_other_tag_fields_are_ignored() {
     for valid in ["t", "E", "P", "z", "A", "e", "p"] {
         assert_eq!(tag(valid).as_str(), valid);
     }
     for invalid in ["", "ab", "#t", "1", "é"] {
-        assert_eq!(TagName::new(invalid), Err(ParseError::UnknownFilterField));
+        assert_eq!(TagName::new(invalid), Err(ParseError::InvalidTagName));
         assert_eq!(
             Filter::from_json(&format!(r##"{{"#{invalid}":[]}}"##)),
-            Err(ParseError::UnknownFilterField),
+            Ok(Filter::default()),
             "{invalid}"
         );
     }
@@ -468,5 +471,95 @@ fn auth_events_answer_the_challenge_for_the_relay() {
     assert!(
         note.to_json()
             .ends_with(r#""kind":22242,"tags":[["relay","wss://relay.example/"],["challenge","c\"1"]],"content":""}"#)
+    );
+}
+
+#[test]
+fn stored_event_json_is_sent_and_extracted_as_written() {
+    let count = include_str!("data/events.jsonl").lines().count();
+    for index in 0..count {
+        let event = event(index);
+        let stored = event.to_json();
+        let client = ClientMessage::event_json(&stored);
+        assert_eq!(
+            ClientMessage::parse(&client),
+            Ok(ClientMessage::Event(event.clone()))
+        );
+        assert_eq!(ClientMessage::event_json_of(&client), Some(stored.as_str()));
+        for id in ["s", r#"a"b"#, r#"{]["#, r"back\slash", "字"] {
+            let relay = RelayMessage::event_json(&sid(id), &stored);
+            assert_eq!(
+                RelayMessage::parse(&relay),
+                Ok(RelayMessage::event(sid(id), event.clone())),
+                "{relay}"
+            );
+            assert_eq!(RelayMessage::event_json_of(&relay), Some(stored.as_str()));
+        }
+    }
+    // The object comes back byte for byte, whatever the spacing and escapes.
+    let spaced = format!(
+        "[ \"\\u0045VENT\" ,\n {} \t]\r\n",
+        include_str!("data/events.jsonl")
+            .lines()
+            .next()
+            .unwrap()
+            .strip_prefix(r#"["EVENT","#)
+            .unwrap()
+            .strip_suffix(']')
+            .unwrap()
+    );
+    let object = ClientMessage::event_json_of(&spaced).unwrap();
+    assert!(object.starts_with('{') && object.ends_with('}'));
+    assert_eq!(Event::from_json(object), Ok(event(0)));
+    let relay = format!(r#"[ "EVENT" , "x\"]" , {object} ]"#);
+    assert_eq!(RelayMessage::event_json_of(&relay), Some(object));
+    for other in [
+        r#"["REQ","s",{}]"#,
+        r#"["EVENT"]"#,
+        r#"["EVENT","s",{}]"#,
+        "[]",
+        "not json",
+        r#"["NOTICE","EVENT"]"#,
+    ] {
+        assert_eq!(ClientMessage::event_json_of(other), None, "{other}");
+    }
+    for other in [r#"["EVENT",{}]"#, r#"["OK","x",true,""]"#, "[]"] {
+        assert_eq!(RelayMessage::event_json_of(other), None, "{other}");
+    }
+}
+
+#[test]
+fn filter_lists_encode_as_arrays_and_match_like_a_req() {
+    let note = event(0);
+    let mut by_kind = Filter::default();
+    by_kind.kinds = Some([note.kind].into());
+    let mut other_kind = Filter::default();
+    other_kind.kinds = Some([note.kind + 1].into());
+    let mut filters = Filters::new(other_kind.clone(), [by_kind.clone()]);
+    assert!(filters.matches(&note));
+    assert!(!Filters::from(other_kind.clone()).matches(&note));
+    filters[1] = other_kind.clone();
+    assert!(!filters.matches(&note));
+
+    let json = filters.to_json();
+    assert_eq!(
+        json,
+        format!("[{},{}]", other_kind.to_json(), other_kind.to_json())
+    );
+    assert_eq!(Filters::from_json(&json), Ok(filters));
+    // The array form of a REQ's filters is what the REQ carries.
+    let req = ClientMessage::req(sid("s"), Filters::new(by_kind.clone(), [Filter::default()]));
+    let ClientMessage::Req { filters, .. } = ClientMessage::parse(&req.to_json()).unwrap() else {
+        panic!("expected REQ")
+    };
+    assert_eq!(Filters::from_json(&filters.to_json()), Ok(filters));
+    assert_eq!(Filters::from_json("[]"), Err(ParseError::NoFilters));
+    assert_eq!(
+        Filters::from_json("{}"),
+        Err(ParseError::WrongType("an array"))
+    );
+    assert_eq!(
+        Filters::from_json(r#"[{"limit":-1}]"#),
+        Err(ParseError::InvalidInteger)
     );
 }

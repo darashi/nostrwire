@@ -144,7 +144,7 @@ fn relay_connection_handles_http_and_transport_errors() {
     let mut connection = Connection::default();
     let mut input = &b"GET / HTTP/1.1\r\nHost: example.org\r\n\r\n"[..];
     assert!(matches!(connection.receive(&mut input),
-        Some(Received::HttpGet { default_response, .. }) if default_response.starts_with(b"HTTP/1.1 200 ")));
+        Some(Received::HttpRequest { default_response, .. }) if default_response.starts_with(b"HTTP/1.1 200 ")));
     assert!(connection.receive_eof().is_none());
 
     let mut connection = Connection::default();
@@ -233,7 +233,8 @@ fn ordinary_root_get_delivers_headers_once() {
     let last = [&b"\n"[..], REQUEST.as_bytes()].concat();
     assert_eq!(
         feed(&mut connection, &last),
-        [Received::HttpGet {
+        [Received::HttpRequest {
+            method: "GET".into(),
             headers: vec![
                 ("host".into(), "example.org".into()),
                 ("connection".into(), "keep-alive".into()),
@@ -267,7 +268,7 @@ fn bad_handshakes() {
             "GET /other HTTP/1.1\r\nHost: example.org\r\n\r\n".into(),
             "404",
         ),
-        ("POST / HTTP/1.1\r\nHost: example.org\r\n\r\n".into(), "400"),
+        (REQUEST.replacen("GET", "POST", 1), "400"),
     ] {
         let mut connection = Connection::default();
         let replies = feed(&mut connection, req.as_bytes());
@@ -482,5 +483,64 @@ fn limits_are_configurable() {
     );
     assert!(
         matches!(&limited[..], [Received::WriteAndClose(bytes)] if bytes.starts_with(b"HTTP/1.1 400 "))
+    );
+}
+
+#[test]
+fn ordinary_requests_of_any_method_get_a_fitting_default() {
+    let request = |method: &str| {
+        let mut connection = Connection::default();
+        let input = format!("{method} /?q HTTP/1.1\r\nHost: example.org\r\n\r\n");
+        feed(&mut connection, input.as_bytes())
+    };
+    for (method, status) in [
+        ("GET", "200 OK"),
+        ("HEAD", "200 OK"),
+        ("OPTIONS", "204 No Content"),
+        ("DELETE", "405 Method Not Allowed"),
+        ("PROPFIND", "405 Method Not Allowed"),
+    ] {
+        let [
+            Received::HttpRequest {
+                method: received,
+                path,
+                default_response,
+                ..
+            },
+        ] = &request(method)[..]
+        else {
+            panic!("{method}");
+        };
+        assert_eq!((received.as_str(), path.as_str()), (method, "/?q"));
+        let response = std::str::from_utf8(default_response).unwrap();
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status}\r\n")),
+            "{response}"
+        );
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        assert_eq!(body.is_empty(), method != "GET", "{method}");
+        if method == "OPTIONS" {
+            assert!(head.contains("\r\nAccess-Control-Allow-Origin: *"));
+            assert!(head.contains("\r\nAccess-Control-Allow-Headers: *"));
+        }
+    }
+    // Methods are tokens, and only a GET upgrades.
+    for invalid in ["G@T", "\"GET\""] {
+        assert!(
+            matches!(&request(invalid)[..], [Received::WriteAndClose(bytes)] if bytes.starts_with(b"HTTP/1.1 400 "))
+        );
+    }
+    let mut connection = Connection::default();
+    let upgrade = REQUEST.replacen("GET", "OPTIONS", 1);
+    assert!(matches!(&feed(&mut connection, upgrade.as_bytes())[..],
+        [Received::WriteAndClose(bytes)] if bytes.starts_with(b"HTTP/1.1 400 ")));
+    let mut connection = Connection::default();
+    let post = b"POST / HTTP/1.1\r\nHost: example.org\r\nContent-Length: 2\r\n\r\n{}";
+    assert!(matches!(&feed(&mut connection, post)[..],
+        [Received::WriteAndClose(bytes)] if bytes.starts_with(b"HTTP/1.1 400 ")));
+    let mut connection = Connection::default().with_path("/nostr");
+    assert!(
+        matches!(&feed(&mut connection, b"OPTIONS / HTTP/1.1\r\nHost: a\r\n\r\n")[..],
+        [Received::WriteAndClose(bytes)] if bytes.starts_with(b"HTTP/1.1 404 "))
     );
 }

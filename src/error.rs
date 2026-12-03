@@ -39,9 +39,8 @@ pub enum ParseError {
     EmptyNegentropyMessage,
     /// An `AUTH` message carries an event whose kind is not 22242.
     NotAuthEvent,
-    /// A filter contains a field that NIP-01 does not define, or a
-    /// [`TagName`](crate::TagName) is not one ASCII letter.
-    UnknownFilterField,
+    /// A [`TagName`](crate::TagName) is not one ASCII letter.
+    InvalidTagName,
     /// The message is valid JSON with the wrong overall shape. The reason
     /// describes the expected shape.
     Shape(&'static str),
@@ -64,7 +63,7 @@ impl fmt::Display for ParseError {
                 f.write_str("expected a non-empty hex-encoded Negentropy message")
             }
             Self::NotAuthEvent => f.write_str("expected a kind 22242 authentication event"),
-            Self::UnknownFilterField => f.write_str("unsupported filter field"),
+            Self::InvalidTagName => f.write_str("tag name is not one ASCII letter"),
         }
     }
 }

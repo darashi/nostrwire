@@ -18,12 +18,14 @@ fn event(index: usize) -> Event {
 
 #[test]
 fn client_message_errors() {
+    // Unknown filter fields are ignored, as a lenient relay does.
+    assert!(ClientMessage::parse(r##"["REQ","x",{"unknown":42,"#ab":["y"]}]"##).is_ok());
     for size in [64, 65] {
         let close = format!(r#"["CLOSE","{}"]"#, "字".repeat(size));
         assert_eq!(ClientMessage::parse(&close).is_ok(), size == 64);
     }
     for filter in [
-        r#"{"unknown":42}"#,
+        r#"{"search":42}"#,
         r#"{"ids":["abc"]}"#,
         r#"{"authors":["ABC"]}"#,
         r#"{"limit":-1}"#,
@@ -39,15 +41,15 @@ fn client_message_errors() {
         ParseError::NoFilters,
         "invalid: expected at least one filter",
     );
-    let unknown = (
-        ParseError::UnknownFilterField,
-        "invalid: unsupported filter field",
+    let non_string = (
+        ParseError::WrongType("a string"),
+        "invalid: expected a string",
     );
     for (command, filters, (error, reply)) in [
         ("REQ", "", no_filters),
         ("COUNT", "", no_filters),
-        ("REQ", r#",{"x":1}"#, unknown),
-        ("COUNT", r#",{},{"x":1}"#, unknown),
+        ("REQ", r##",{"#t":[1]}"##, non_string),
+        ("COUNT", r##",{},{"#t":[1]}"##, non_string),
     ] {
         assert_eq!(
             ClientMessage::parse(&format!(r#"["{command}","q"{filters}]"#)),
