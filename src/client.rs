@@ -52,7 +52,12 @@ pub enum Received {
     /// A complete Nostr relay message for the application.
     Message(RelayMessage),
     /// A malformed or unknown relay message. The connection stays open.
-    Invalid(ParseError),
+    Invalid {
+        /// What is wrong with the message.
+        error: ParseError,
+        /// The message as received.
+        text: String,
+    },
     /// The relay accepted the upgrade. From now on, encode outgoing messages
     /// with [`Connection::encoder`].
     Opened {
@@ -298,7 +303,7 @@ impl Connection {
                 Some(match event {
                     Event::Text(text) => match RelayMessage::parse(&text) {
                         Ok(message) => Received::Message(message),
-                        Err(error) => Received::Invalid(error),
+                        Err(error) => Received::Invalid { error, text },
                     },
                     Event::Write(bytes) => Received::Write(bytes),
                     Event::WriteAndClose(bytes) => Received::WriteAndClose(bytes),
@@ -498,7 +503,10 @@ mod tests {
         let mut connection = Connection::upgraded([0; 32]);
         assert_eq!(
             received(&mut connection, &hello),
-            [Received::Invalid(ParseError::Json("invalid JSON value"))]
+            [Received::Invalid {
+                error: ParseError::Json("invalid JSON value"),
+                text: "Hello".into()
+            }]
         );
         let masked = [
             0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58,

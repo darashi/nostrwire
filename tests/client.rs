@@ -1,5 +1,9 @@
 use nostrwire::client::{self, InvalidUrl};
-use nostrwire::{ClientMessage, Filter, ParseError, RelayMessage, relay};
+use nostrwire::{ClientMessage, Filter, ParseError, RelayMessage, SubscriptionId, relay};
+
+fn sid(id: &str) -> SubscriptionId {
+    SubscriptionId::new(id).unwrap()
+}
 
 const URL: &str = "ws://relay.example/nostr?token=x";
 
@@ -223,8 +227,8 @@ fn messages_flow_both_ways_with_and_without_compression() {
         kinds.limit = Some(10);
         let outgoing = [
             ClientMessage::Event(note.clone()),
-            ClientMessage::req("notes", [kinds]),
-            ClientMessage::close("notes"),
+            ClientMessage::req(sid("notes"), [kinds]),
+            ClientMessage::close(sid("notes")),
         ];
         let wire: Vec<u8> = outgoing
             .iter()
@@ -238,8 +242,8 @@ fn messages_flow_both_ways_with_and_without_compression() {
 
         let replies = [
             RelayMessage::ok(note.id, true, ""),
-            RelayMessage::event("notes", note.clone()),
-            RelayMessage::eose("notes"),
+            RelayMessage::event(sid("notes"), note.clone()),
+            RelayMessage::eose(sid("notes")),
             RelayMessage::notice("hello"),
         ];
         let wire: Vec<u8> = replies
@@ -258,14 +262,17 @@ fn messages_flow_both_ways_with_and_without_compression() {
         let unknown = relay.encoder().text(r#"["WHAT"]"#);
         assert!(matches!(
             &client_feed(&mut client, &unknown)[..],
-            [client::Received::Invalid(ParseError::Shape(_))]
+            [client::Received::Invalid {
+                error: ParseError::Shape(_),
+                text,
+            }] if text == r#"["WHAT"]"#
         ));
         assert_eq!(
             client_feed(
                 &mut client,
-                &RelayMessage::eose("x").to_frame(relay.encoder())
+                &RelayMessage::eose(sid("x")).to_frame(relay.encoder())
             ),
-            [client::Received::Message(RelayMessage::eose("x"))]
+            [client::Received::Message(RelayMessage::eose(sid("x")))]
         );
     }
 }
@@ -351,7 +358,7 @@ fn frames_after_the_upgrade_response_in_the_same_read_are_kept() {
         response,
         RelayMessage::auth("challenge").to_frame(encoder),
         vec![0x89, 0],
-        RelayMessage::eose("s").to_frame(encoder),
+        RelayMessage::eose(sid("s")).to_frame(encoder),
     ]
     .concat();
     for split in 0..=data.len() {
@@ -369,7 +376,7 @@ fn frames_after_the_upgrade_response_in_the_same_read_are_kept() {
         assert!(matches!(&received[2], client::Received::Write(pong) if pong[..2] == [0x8a, 0x80]));
         assert_eq!(
             received[3..],
-            [client::Received::Message(RelayMessage::eose("s"))]
+            [client::Received::Message(RelayMessage::eose(sid("s")))]
         );
     }
 }
@@ -444,9 +451,10 @@ fn relay_messages_compressed_by_zlib_arrive_through_the_client() {
                 }
             }
             frame.extend(compressed);
-            let expected = match RelayMessage::parse(&String::from_utf8(unhex(plain)).unwrap()) {
+            let text = String::from_utf8(unhex(plain)).unwrap();
+            let expected = match RelayMessage::parse(&text) {
                 Ok(message) => client::Received::Message(message),
-                Err(error) => client::Received::Invalid(error),
+                Err(error) => client::Received::Invalid { error, text },
             };
             assert_eq!(client_feed(&mut client, &frame), [expected]);
         }

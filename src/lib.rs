@@ -36,8 +36,11 @@ mod prelude {
     pub(crate) use alloc::{format, vec};
 }
 
-pub use error::ParseError;
-pub use protocol::{ClientMessage, Event, Filter, RelayMessage};
+pub use error::{ParseError, Rejection};
+pub use protocol::{
+    AuthEvent, ClientMessage, Event, Filter, Filters, NegentropyMessage, NotAuthEvent,
+    RelayMessage, SubscriptionId, Tag, TagName,
+};
 
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]

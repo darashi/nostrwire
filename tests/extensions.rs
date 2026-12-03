@@ -1,12 +1,18 @@
-use nostrwire::{ClientMessage, RelayMessage};
+use nostrwire::{
+    AuthEvent, ClientMessage, ParseError, Rejection, RelayMessage, SubscriptionId, Tag,
+};
+
+fn sid(id: &str) -> SubscriptionId {
+    SubscriptionId::new(id).unwrap()
+}
 
 #[test]
 fn eose_distinguishes_omitted_empty_and_multiple_hints() {
     let with_hints = |hints: &[&str]| RelayMessage::Eose {
-        subscription: "s".into(),
+        subscription: sid("s"),
         hints: Some(hints.iter().map(|&s| s.to_owned()).collect()),
     };
-    assert_eq!(RelayMessage::eose("s").to_json(), r#"["EOSE","s"]"#);
+    assert_eq!(RelayMessage::eose(sid("s")).to_json(), r#"["EOSE","s"]"#);
     assert_eq!(with_hints(&[]).to_json(), r#"["EOSE","s",[]]"#);
     assert_eq!(
         with_hints(&["auth", "finish", "custom\"hint"]).to_json(),
@@ -21,17 +27,38 @@ fn auth_events_are_distinct_from_publications() {
         panic!("expected an event");
     };
     let auth = |text: String| ClientMessage::parse(&format!(r#"["AUTH",{text}]"#));
-    assert!(matches!(
+    let wrong_kind = ParseError::NotAuthEvent;
+    assert_eq!(
         auth(event.to_json()),
-        Err(RelayMessage::Ok { id, accepted: false, .. }) if id == event.id
-    ));
-    event.kind = 22242;
+        Err(Rejection {
+            error: wrong_kind,
+            reply: RelayMessage::ok(
+                event.id,
+                false,
+                "invalid: expected a kind 22242 authentication event"
+            ),
+        })
+    );
+    let error = AuthEvent::try_from(event.clone()).unwrap_err();
+    assert_eq!(error.to_string(), wrong_kind.to_string());
+    assert_eq!(ParseError::from(error.clone()), wrong_kind);
+    assert_eq!(error.into_event(), event);
+    event.kind = AuthEvent::KIND;
     event.tags = vec![
-        vec!["challenge".into(), "opaque challenge".into()],
-        vec!["relay".into(), "wss://relay.example/".into()],
+        Tag::new("challenge", ["opaque challenge"]),
+        Tag::new("relay", ["wss://relay.example/"]),
     ];
-    assert_eq!(auth(event.to_json()).unwrap(), ClientMessage::Auth(event));
-    assert!(matches!(auth("{}".into()), Err(RelayMessage::Notice(_))));
+    assert_eq!(
+        auth(event.to_json()),
+        Ok(ClientMessage::Auth(AuthEvent::try_from(event).unwrap()))
+    );
+    assert!(matches!(
+        auth("{}".into()),
+        Err(Rejection {
+            reply: RelayMessage::Notice(_),
+            ..
+        })
+    ));
     assert_eq!(
         RelayMessage::Auth("a\"b\\c".into()).to_json(),
         r#"["AUTH","a\"b\\c"]"#
@@ -78,7 +105,7 @@ fn count_and_req_accept_search_filters() {
     ] {
         assert!(matches!(
             ClientMessage::parse(invalid),
-            Err(RelayMessage::Closed { subscription, .. }) if subscription == "query"
+            Err(Rejection { reply: RelayMessage::Closed { subscription, .. }, .. }) if subscription == "query"
         ));
     }
 }
@@ -87,7 +114,7 @@ fn count_and_req_accept_search_filters() {
 fn count_replies_encode_only_the_supplied_fields() {
     let reply = |approximate, hll| {
         RelayMessage::Count {
-            subscription: "q\"".into(),
+            subscription: sid("q\""),
             count: 12,
             approximate,
             hll,

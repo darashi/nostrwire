@@ -1,4 +1,4 @@
-use nostrwire::{Event, Filter};
+use nostrwire::{AuthEvent, Event, Filter};
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -27,8 +27,8 @@ fn address(event: &Event) -> Option<(u16, &[u8; 32], &str)> {
         30000..=39999 => event
             .tags
             .iter()
-            .find(|tag| tag.first().is_some_and(|key| key == "d"))
-            .and_then(|tag| tag.get(1))
+            .find(|tag| tag.name() == "d")
+            .and_then(|tag| tag.values().first())
             .map_or("", String::as_str),
         _ => return None,
     };
@@ -47,7 +47,7 @@ pub(super) struct Store {
 impl Store {
     // Insert a verified event. Return an OK reply reason for duplicates or stale events.
     pub(super) fn insert(&mut self, event: &Arc<Event>) -> Result<(), (bool, &'static str)> {
-        if event.kind == 22242 {
+        if event.kind == AuthEvent::KIND {
             return Err((false, "blocked: authentication events cannot be published"));
         }
         if self.events.contains_key(&event.id) {

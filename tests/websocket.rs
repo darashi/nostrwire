@@ -1,5 +1,9 @@
 use nostrwire::relay::{Connection, Received};
-use nostrwire::{ClientMessage, RelayMessage, websocket};
+use nostrwire::{ClientMessage, ParseError, RelayMessage, SubscriptionId, websocket};
+
+fn sid(id: &str) -> SubscriptionId {
+    SubscriptionId::new(id).unwrap()
+}
 
 const REQUEST: &str = "GET / HTTP/1.1\r\nHost: example.org\r\nUpgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
 
@@ -65,10 +69,15 @@ fn socket_bytes_to_client_message_and_relay_message_to_socket_bytes() {
             subscription,
             filters,
         }),
-        Received::Invalid(RelayMessage::Closed {
-            subscription: invalid,
-            ..
-        }),
+        Received::Invalid {
+            reply:
+                RelayMessage::Closed {
+                    subscription: invalid,
+                    ..
+                },
+            error,
+            text,
+        },
         Received::Message(ClientMessage::Close(closed)),
         Received::WriteAndClose(close),
     ] = &received[..]
@@ -81,6 +90,8 @@ fn socket_bytes_to_client_message_and_relay_message_to_socket_bytes() {
     assert_eq!(filters[0].limit, Some(0));
     assert_eq!(filters[0].kinds, Some([1].into()));
     assert_eq!(invalid, "bad");
+    assert_eq!(*error, ParseError::NoFilters);
+    assert_eq!(text, r#"["REQ","bad"]"#);
     assert_eq!(closed, "notes");
     assert_eq!(close, &[0x88, 2, 3, 232]);
 
@@ -106,10 +117,10 @@ fn extension_messages_share_an_open_websocket() {
         Some(Received::Message(ClientMessage::Count { subscription, filters }))
         if subscription == "q" && filters[0].search.as_deref() == Some("rust")));
     assert!(matches!(connection.receive(&mut input),
-        Some(Received::Invalid(RelayMessage::NegErr { subscription, .. })) if subscription == "q"));
+        Some(Received::Invalid { reply: RelayMessage::NegErr { subscription, .. }, .. }) if subscription == "q"));
     assert_eq!(
         connection.receive(&mut input),
-        Some(Received::Message(ClientMessage::NegClose("q".into())))
+        Some(Received::Message(ClientMessage::NegClose(sid("q"))))
     );
     assert!(input.is_empty());
     assert_eq!(
@@ -178,8 +189,8 @@ fn pipelined_upgrade_fragmented_utf8_and_ping_at_every_split() {
             path: "/".into(),
         },
         Received::Write(vec![0x8a, 2, b'h', b'i']),
-        Received::Message(ClientMessage::Close("🚀".into())),
-        Received::Message(ClientMessage::Close("next".into())),
+        Received::Message(ClientMessage::Close(sid("🚀"))),
+        Received::Message(ClientMessage::Close(sid("next"))),
     ];
 
     for split in 0..=data.len() {
@@ -343,10 +354,7 @@ fn frame_lengths_and_server_encoding() {
         for chunk in data.chunks(3) {
             events.extend(feed(&mut connection, chunk));
         }
-        assert_eq!(
-            events,
-            [Received::Message(ClientMessage::Close("s".into()))]
-        );
+        assert_eq!(events, [Received::Message(ClientMessage::Close(sid("s")))]);
         let output = connection.encoder().text(&text);
         assert_eq!(output[0], 0x81);
         assert_eq!(output[1], data[1] & 127);
@@ -358,7 +366,10 @@ fn frame_lengths_and_server_encoding() {
     let empty = feed(&mut Connection::upgraded(), &frame(0x81, b""));
     assert!(matches!(
         &empty[..],
-        [Received::Invalid(RelayMessage::Notice(_))]
+        [Received::Invalid {
+            reply: RelayMessage::Notice(_),
+            ..
+        }]
     ));
     assert_eq!(Connection::upgraded().encoder().text(""), [0x81, 0]);
 }
@@ -430,7 +441,7 @@ fn limits_are_configurable() {
     limits.max_message_bytes = 4;
     let data = frame(0x81, b"hello");
     let default = feed(&mut Connection::upgraded(), &data);
-    assert!(matches!(&default[..], [Received::Invalid(_)]));
+    assert!(matches!(&default[..], [Received::Invalid { .. }]));
     let limited = feed(&mut Connection::upgraded().with_limits(limits), &data);
     assert!(matches!(&limited[..], [Received::Failed { error, .. }] if error.code == 1009));
     let fragments = [frame(0x01, b"he"), frame(0x80, b"llo")].concat();

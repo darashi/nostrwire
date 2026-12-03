@@ -1,7 +1,11 @@
 use nostrwire::relay::Connection;
-use nostrwire::{ClientMessage, Event, RelayMessage};
+use nostrwire::{ClientMessage, Event, RelayMessage, SubscriptionId, Tag};
 use std::hint::black_box;
 use std::time::{Duration, Instant};
+
+fn sid(id: &str) -> SubscriptionId {
+    SubscriptionId::new(id).unwrap()
+}
 
 fn measure<T>(name: &str, mut operation: impl FnMut() -> T) {
     let mut sample = |iterations| {
@@ -27,7 +31,7 @@ fn measure<T>(name: &str, mut operation: impl FnMut() -> T) {
 fn event_paths(name: &str, event: Event) {
     let encoder = Connection::upgraded().encoder();
     let json = event.to_json();
-    let reply = RelayMessage::event("notes", event);
+    let reply = RelayMessage::event(sid("notes"), event);
     measure(&format!("event/parse/{name}"), || {
         Event::from_json(black_box(&json)).unwrap()
     });
@@ -80,7 +84,7 @@ fn main() {
     escaped.content = "{\"x\":\"a\\b\"}\n".repeat(200);
     event_paths("escaped", escaped);
     let mut tagged = events[0].clone();
-    tagged.tags = (0..80).map(|i| vec!["t".into(), i.to_string()]).collect();
+    tagged.tags = (0..80).map(|i| Tag::new("t", [i.to_string()])).collect();
     event_paths("many-tags", tagged);
     let ok = RelayMessage::ok(events[0].id, true, "");
     let encoder = Connection::upgraded().encoder();
@@ -100,7 +104,7 @@ fn deflate_paths(event: &Event) {
     let mut connection = Connection::default().with_deflate();
     connection.receive(&mut request.as_bytes()).unwrap();
     let encoder = connection.encoder();
-    let reply = RelayMessage::event("notes", event.clone());
+    let reply = RelayMessage::event(sid("notes"), event.clone());
     measure("deflate/frame/event", || {
         black_box(&reply).to_frame(encoder)
     });

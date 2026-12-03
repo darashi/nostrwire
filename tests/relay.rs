@@ -1,4 +1,8 @@
-use nostrwire::{ClientMessage, Event, RelayMessage};
+use nostrwire::{ClientMessage, Event, ParseError, Rejection, RelayMessage, SubscriptionId};
+
+fn sid(id: &str) -> SubscriptionId {
+    SubscriptionId::new(id).unwrap()
+}
 
 const EVENTS: &str = include_str!("data/events.jsonl");
 
@@ -28,20 +32,30 @@ fn client_message_errors() {
         let req = format!(r#"["REQ","x",{filter}]"#);
         assert!(matches!(
             ClientMessage::parse(&req),
-            Err(RelayMessage::Closed { subscription, .. }) if subscription == "x"
+            Err(Rejection { reply: RelayMessage::Closed { subscription, .. }, .. }) if subscription == "x"
         ));
     }
     for notice in [r#"["CLOSE",""]"#, r#"["WHAT"]"#, "[]", "not json"] {
         assert!(matches!(
             ClientMessage::parse(notice),
-            Err(RelayMessage::Notice(_))
+            Err(Rejection {
+                reply: RelayMessage::Notice(_),
+                ..
+            })
         ));
     }
     let malformed = fixture(0).replace(r#""kind":1"#, r#""kind":-1"#);
-    assert!(matches!(
+    assert_eq!(
         ClientMessage::parse(&malformed),
-        Err(RelayMessage::Ok { id, accepted: false, .. }) if id == event(0).id
-    ));
+        Err(Rejection {
+            error: ParseError::InvalidInteger,
+            reply: RelayMessage::ok(
+                event(0).id,
+                false,
+                "invalid: integer out of range or invalid"
+            ),
+        })
+    );
 }
 
 #[test]
@@ -62,7 +76,7 @@ fn relay_responses_encode_optional_parameters_as_strings() {
         )
     );
     let closed = RelayMessage::Closed {
-        subscription: "notes".to_owned(),
+        subscription: sid("notes"),
         message,
         params,
     };
@@ -99,7 +113,7 @@ fn signed_events_can_be_received_verified_and_sent() {
         };
         assert!(event.verify());
         let reply = RelayMessage::Event {
-            subscription: "notes".into(),
+            subscription: sid("notes"),
             event: event.clone().into(),
         };
         assert_eq!(

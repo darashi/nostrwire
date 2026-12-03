@@ -1,4 +1,14 @@
-use nostrwire::{ClientMessage, RelayMessage};
+use nostrwire::{
+    ClientMessage, NegentropyMessage, ParseError, Rejection, RelayMessage, SubscriptionId,
+};
+
+fn sid(id: &str) -> SubscriptionId {
+    SubscriptionId::new(id).unwrap()
+}
+
+fn negentropy(bytes: Vec<u8>) -> NegentropyMessage {
+    NegentropyMessage::try_from(bytes).unwrap()
+}
 
 #[test]
 fn open_continue_and_close_reconciliation() {
@@ -13,11 +23,12 @@ fn open_continue_and_close_reconciliation() {
     assert_eq!(subscription, "sync");
     assert_eq!(filter.kinds, Some([1].into()));
     // Version 1, upper bound at infinity, empty list of event IDs.
-    assert_eq!(message, [0x61, 0, 0, 2, 0]);
+    assert_eq!(message.as_bytes(), [0x61, 0, 0, 2, 0]);
 
     let wire = format!(r#"["NEG-MSG","sync","6100000201{}"]"#, "aF".repeat(32));
-    let mut message = vec![0x61, 0, 0, 2, 1];
-    message.extend([0xaf; 32]);
+    let mut bytes = vec![0x61, 0, 0, 2, 1];
+    bytes.extend([0xaf; 32]);
+    let message = negentropy(bytes);
     assert_eq!(
         ClientMessage::parse(&wire),
         Ok(ClientMessage::NegMsg {
@@ -40,12 +51,12 @@ fn open_continue_and_close_reconciliation() {
 fn versions_and_reconciliation_errors() {
     assert!(matches!(
         ClientMessage::parse(r#"["NEG-OPEN","sync",{},"62"]"#),
-        Ok(ClientMessage::NegOpen { message, .. }) if message == [0x62]
+        Ok(ClientMessage::NegOpen { message, .. }) if message.version() == 0x62 && message.as_bytes().len() == 1
     ));
     assert_eq!(
         RelayMessage::NegMsg {
-            subscription: "a\"b".into(),
-            message: vec![0x61]
+            subscription: sid("a\"b"),
+            message: negentropy(vec![0x61])
         }
         .to_json(),
         r#"["NEG-MSG","a\"b","61"]"#
@@ -58,7 +69,7 @@ fn versions_and_reconciliation_errors() {
         ),
     ] {
         let error = RelayMessage::NegErr {
-            subscription: "sync".into(),
+            subscription: sid("sync"),
             message: "blocked: query too big".into(),
             max_records,
         };
@@ -82,7 +93,7 @@ fn malformed_reconciliation_requests() {
         assert!(
             matches!(
                 ClientMessage::parse(wire),
-                Err(RelayMessage::NegErr { subscription, message, max_records: None })
+                Err(Rejection { reply: RelayMessage::NegErr { subscription, message, max_records: None }, .. })
                     if subscription == "sync" && message.starts_with("invalid: ")
             ),
             "{wire}"
@@ -94,8 +105,25 @@ fn malformed_reconciliation_requests() {
         r#"["NEG-CLOSE"]"#,
     ] {
         assert!(
-            matches!(ClientMessage::parse(wire), Err(RelayMessage::Notice(_))),
+            matches!(
+                ClientMessage::parse(wire),
+                Err(Rejection {
+                    reply: RelayMessage::Notice(_),
+                    ..
+                })
+            ),
             "{wire}"
         );
     }
+}
+
+#[test]
+fn empty_messages_are_rejected_by_the_constructor_and_the_parser() {
+    let empty = ParseError::EmptyNegentropyMessage;
+    assert_eq!(NegentropyMessage::try_from(Vec::new()), Err(empty));
+    assert!(matches!(
+        ClientMessage::parse(r#"["NEG-MSG","sync",""]"#),
+        Err(Rejection { error, .. }) if error == empty
+    ));
+    assert_eq!(RelayMessage::parse(r#"["NEG-MSG","sync",""]"#), Err(empty));
 }

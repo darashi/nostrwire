@@ -1,6 +1,13 @@
 use nostrwire::relay::{Connection, Received};
-use nostrwire::{ClientMessage, Event, Filter, ParseError, RelayMessage, client, hex, websocket};
+use nostrwire::{
+    ClientMessage, Event, Filter, ParseError, Rejection, RelayMessage, SubscriptionId, Tag, client,
+    hex, websocket,
+};
 use std::sync::Arc;
+
+fn sid(id: &str) -> SubscriptionId {
+    SubscriptionId::new(id).unwrap()
+}
 
 const EVENTS: &str = include_str!("data/events.jsonl");
 
@@ -13,12 +20,12 @@ fn event(index: usize) -> Event {
 }
 
 fn filter(json: &str) -> Filter {
-    let ClientMessage::Req { mut filters, .. } =
+    let ClientMessage::Req { filters, .. } =
         ClientMessage::parse(&format!(r#"["REQ","s",{json}]"#)).unwrap()
     else {
         panic!("expected REQ")
     };
-    filters.remove(0)
+    filters.into_iter().next().unwrap()
 }
 
 fn masked(first: u8, data: &[u8]) -> Vec<u8> {
@@ -93,6 +100,33 @@ fn filters_match_nip01_conditions_and_leave_search_to_the_relay() {
 }
 
 #[test]
+fn e_and_p_conditions_match_referenced_ids_in_lowercase_hex() {
+    let mut note = event(0);
+    let (referenced, key) = ([0xab; 32], [0xcd; 32]);
+    note.tags.push(Tag::new("e", [hex::encode(&referenced)]));
+    note.tags
+        .push(Tag::new("p", [hex::encode(&key).to_uppercase()]));
+    let e = hex::encode(&referenced);
+    let p = hex::encode(&key);
+    for (json, expected) in [
+        (format!(r##"{{"#e":["{e}"]}}"##), true),
+        (format!(r##"{{"#e":["{}","{e}"]}}"##, "0".repeat(64)), true),
+        (format!(r##"{{"#e":["{}"]}}"##, "0".repeat(64)), false),
+        (r##"{"#e":[]}"##.to_owned(), false),
+        // NIP-01 keys are lowercase, so an uppercase tag value never matches.
+        (format!(r##"{{"#p":["{p}"]}}"##), false),
+        (format!(r##"{{"#e":["{e}"],"#t":["rust"]}}"##), true),
+        (format!(r##"{{"#e":["{e}"],"#t":["go"]}}"##), false),
+    ] {
+        assert_eq!(filter(&json).matches(&note), expected, "{json}");
+    }
+    let mut by_key = Filter::default();
+    by_key.p_tags = Some([key].into());
+    note.tags.push(Tag::new("p", [p]));
+    assert!(by_key.matches(&note));
+}
+
+#[test]
 fn hex_round_trips_lowercase_only() {
     let note = event(0);
     let text = hex::encode(&note.sig);
@@ -141,7 +175,7 @@ fn parse_errors_are_matchable_and_readable() {
     );
     assert!(matches!(
         ClientMessage::parse(&malformed),
-        Err(RelayMessage::Ok { message, .. }) if message == "invalid: integer out of range or invalid"
+        Err(Rejection { reply: RelayMessage::Ok { message, .. }, .. }) if message == "invalid: integer out of range or invalid"
     ));
 }
 
@@ -149,9 +183,9 @@ fn parse_errors_are_matchable_and_readable() {
 fn constructors_fill_optional_fields_with_none() {
     let note = Arc::new(event(0));
     assert_eq!(
-        RelayMessage::event("s", Arc::clone(&note)),
+        RelayMessage::event(sid("s"), Arc::clone(&note)),
         RelayMessage::Event {
-            subscription: "s".into(),
+            subscription: sid("s"),
             event: note
         }
     );
@@ -164,19 +198,19 @@ fn constructors_fill_optional_fields_with_none() {
             params: None
         }
     );
-    assert_eq!(RelayMessage::eose("s").to_json(), r#"["EOSE","s"]"#);
+    assert_eq!(RelayMessage::eose(sid("s")).to_json(), r#"["EOSE","s"]"#);
     assert_eq!(
-        RelayMessage::closed("s", "error: x").to_json(),
+        RelayMessage::closed(sid("s"), "error: x").to_json(),
         r#"["CLOSED","s","error: x"]"#
     );
     assert_eq!(RelayMessage::notice("hi").to_json(), r#"["NOTICE","hi"]"#);
     assert_eq!(RelayMessage::auth("c").to_json(), r#"["AUTH","c"]"#);
     assert_eq!(
-        RelayMessage::count("q", 3).to_json(),
+        RelayMessage::count(sid("q"), 3).to_json(),
         r#"["COUNT","q",{"count":3}]"#
     );
     assert_eq!(
-        RelayMessage::neg_err("n", "closed: x").to_json(),
+        RelayMessage::neg_err(sid("n"), "closed: x").to_json(),
         r#"["NEG-ERR","n","closed: x"]"#
     );
 }
@@ -232,7 +266,7 @@ fn server_initiated_ping_and_close() {
     assert_eq!(
         feed(&mut connection, &input),
         [
-            Received::Message(ClientMessage::Close("s".into())),
+            Received::Message(ClientMessage::Close(sid("s"))),
             Received::WriteAndClose(Vec::new()),
         ]
     );
@@ -316,7 +350,7 @@ fn text_of(received: Vec<Received>) -> Vec<String> {
         .into_iter()
         .map(|r| match r {
             Received::Message(m) => format!("{m:?}"),
-            Received::Invalid(m) => m.to_json(),
+            Received::Invalid { reply, .. } => reply.to_json(),
             other => panic!("{other:?}"),
         })
         .collect()
@@ -325,7 +359,7 @@ fn text_of(received: Vec<Received>) -> Vec<String> {
 fn expected_text(plain: &str) -> String {
     match ClientMessage::parse(plain) {
         Ok(m) => format!("{m:?}"),
-        Err(m) => m.to_json(),
+        Err(rejection) => rejection.reply.to_json(),
     }
 }
 
@@ -371,7 +405,7 @@ fn messages_compressed_without_context_takeover_and_small_windows() {
     let received = feed(&mut connection, &masked(0x81, br#"["CLOSE","x"]"#));
     assert_eq!(
         received,
-        [Received::Message(ClientMessage::Close("x".into()))]
+        [Received::Message(ClientMessage::Close(sid("x")))]
     );
 }
 
@@ -420,7 +454,7 @@ fn compression_violations_close_the_connection() {
 
 #[test]
 fn outgoing_frames_compress_when_agreed() {
-    let message = RelayMessage::event("feed", event(0));
+    let message = RelayMessage::event(sid("feed"), event(0));
     let json = message.to_json();
     let plain = message.to_frame(Connection::upgraded().encoder());
     let mut expected = vec![0x81, 126];
@@ -438,7 +472,7 @@ fn outgoing_frames_compress_when_agreed() {
     assert!(frame.len() < json.len());
     // Short messages are sent as they are.
     assert_eq!(
-        RelayMessage::eose("s").to_frame(encoder),
+        RelayMessage::eose(sid("s")).to_frame(encoder),
         b"\x81\x0c[\"EOSE\",\"s\"]"
     );
 

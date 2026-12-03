@@ -1,4 +1,7 @@
-use super::{Event, negentropy_bytes, parse_hex, string, write_strings};
+use super::{
+    Event, NegentropyMessage, SubscriptionId, negentropy, parse_hex, string, subscription,
+    write_strings,
+};
 use crate::crypto::{Hex, unhex_bytes, write_hex};
 use crate::json::{self, Value, quote};
 use crate::prelude::*;
@@ -13,7 +16,7 @@ pub enum RelayMessage {
     /// An event that matches a subscription.
     Event {
         /// The matching subscription ID.
-        subscription: String,
+        subscription: SubscriptionId,
         /// The event.
         event: Arc<Event>,
     },
@@ -22,7 +25,7 @@ pub enum RelayMessage {
     /// The result of a NIP-45 count request.
     Count {
         /// The request ID from the client.
-        subscription: String,
+        subscription: SubscriptionId,
         /// Number of matching events.
         count: u64,
         /// Whether the count is an estimate, when indicated by the relay.
@@ -45,7 +48,7 @@ pub enum RelayMessage {
     /// The end of stored events for a subscription.
     Eose {
         /// The subscription for which stored events have been sent.
-        subscription: String,
+        subscription: SubscriptionId,
         /// NIP-67 completeness hints such as `finish`, `more`, or `auth`.
         /// `None` omits the list and `Some(vec![])` sends an empty list. Send
         /// the NIP-42 authentication challenge before sending an `auth` hint.
@@ -54,7 +57,7 @@ pub enum RelayMessage {
     /// The relay ended or refused a subscription.
     Closed {
         /// The subscription ID.
-        subscription: String,
+        subscription: SubscriptionId,
         /// A machine-readable prefix and a human-readable reason.
         message: String,
         /// An optional extra string parameter.
@@ -65,15 +68,14 @@ pub enum RelayMessage {
     /// Reply to a NIP-77 reconciliation message.
     NegMsg {
         /// The reconciliation session ID.
-        subscription: String,
-        /// Binary Negentropy message, including its version byte. It must not
-        /// be empty, because parsing rejects an empty message.
-        message: Vec<u8>,
+        subscription: SubscriptionId,
+        /// The Negentropy message.
+        message: NegentropyMessage,
     },
     /// Refuse or terminate a NIP-77 reconciliation session.
     NegErr {
         /// The reconciliation session ID.
-        subscription: String,
+        subscription: SubscriptionId,
         /// A machine-readable prefix and a human-readable reason.
         message: String,
         /// Optional maximum number of records for a blocked query.
@@ -84,9 +86,9 @@ pub enum RelayMessage {
 impl RelayMessage {
     /// An `EVENT` for a subscription. Pass an `Arc<Event>` to share one event
     /// among many subscriptions without copying it.
-    pub fn event(subscription: impl Into<String>, event: impl Into<Arc<Event>>) -> Self {
+    pub fn event(subscription: SubscriptionId, event: impl Into<Arc<Event>>) -> Self {
         Self::Event {
-            subscription: subscription.into(),
+            subscription,
             event: event.into(),
         }
     }
@@ -103,17 +105,17 @@ impl RelayMessage {
     }
 
     /// An `EOSE` without NIP-67 hints.
-    pub fn eose(subscription: impl Into<String>) -> Self {
+    pub fn eose(subscription: SubscriptionId) -> Self {
         Self::Eose {
-            subscription: subscription.into(),
+            subscription,
             hints: None,
         }
     }
 
     /// A `CLOSED` reply without the optional extra parameter.
-    pub fn closed(subscription: impl Into<String>, message: impl Into<String>) -> Self {
+    pub fn closed(subscription: SubscriptionId, message: impl Into<String>) -> Self {
         Self::Closed {
-            subscription: subscription.into(),
+            subscription,
             message: message.into(),
             params: None,
         }
@@ -130,9 +132,9 @@ impl RelayMessage {
     }
 
     /// An exact NIP-45 `COUNT` result, without the estimate flag or registers.
-    pub fn count(subscription: impl Into<String>, count: u64) -> Self {
+    pub fn count(subscription: SubscriptionId, count: u64) -> Self {
         Self::Count {
-            subscription: subscription.into(),
+            subscription,
             count,
             approximate: None,
             hll: None,
@@ -140,17 +142,18 @@ impl RelayMessage {
     }
 
     /// A `NEG-ERR` that ends a NIP-77 session, without a record limit.
-    pub fn neg_err(subscription: impl Into<String>, message: impl Into<String>) -> Self {
+    pub fn neg_err(subscription: SubscriptionId, message: impl Into<String>) -> Self {
         Self::NegErr {
-            subscription: subscription.into(),
+            subscription,
             message: message.into(),
             max_records: None,
         }
     }
 
-    /// Decode a relay message, checking its structure. Use [`Event::verify`]
-    /// to check the signature of an event from an untrusted relay. Unknown
-    /// commands and malformed messages return a [`ParseError`].
+    /// Decode a relay message, checking its structure, including that each
+    /// subscription ID is valid. Use [`Event::verify`] to check the signature
+    /// of an event from an untrusted relay. Unknown commands and malformed
+    /// messages return a [`ParseError`].
     pub fn parse(text: &str) -> Result<Self, ParseError> {
         let root = json::parse(text)?;
         let (command, args) = root
@@ -159,8 +162,8 @@ impl RelayMessage {
             .ok_or(ParseError::Shape("empty message"))?;
         let optional = |rest: &[Value]| rest.first().map(string).transpose();
         Ok(match (command.string()?, args) {
-            ("EVENT", [subscription, event]) => Self::Event {
-                subscription: string(subscription)?,
+            ("EVENT", [id, event]) => Self::Event {
+                subscription: subscription(id)?,
                 event: Arc::new(Event::from_value(event)?),
             },
             ("OK", [id, accepted, message, params @ ..]) if params.len() <= 1 => Self::Ok {
@@ -169,24 +172,24 @@ impl RelayMessage {
                 message: string(message)?,
                 params: optional(params)?,
             },
-            ("EOSE", [subscription, hints @ ..]) if hints.len() <= 1 => Self::Eose {
-                subscription: string(subscription)?,
+            ("EOSE", [id, hints @ ..]) if hints.len() <= 1 => Self::Eose {
+                subscription: subscription(id)?,
                 hints: hints
                     .first()
                     .map(|hints| hints.array()?.iter().map(string).collect())
                     .transpose()?,
             },
-            ("CLOSED", [subscription, message, params @ ..]) if params.len() <= 1 => Self::Closed {
-                subscription: string(subscription)?,
+            ("CLOSED", [id, message, params @ ..]) if params.len() <= 1 => Self::Closed {
+                subscription: subscription(id)?,
                 message: string(message)?,
                 params: optional(params)?,
             },
             ("NOTICE", [message]) => Self::Notice(string(message)?),
             ("AUTH", [challenge]) => Self::Auth(string(challenge)?),
-            ("COUNT", [subscription, result]) => {
+            ("COUNT", [id, result]) => {
                 let fields = result.object()?;
                 Self::Count {
-                    subscription: string(subscription)?,
+                    subscription: subscription(id)?,
                     count: fields
                         .get("count")
                         .ok_or(ParseError::Shape("expected a count"))?
@@ -202,12 +205,12 @@ impl RelayMessage {
                         .transpose()?,
                 }
             }
-            ("NEG-MSG", [subscription, message]) => Self::NegMsg {
-                subscription: string(subscription)?,
-                message: negentropy_bytes(message)?,
+            ("NEG-MSG", [id, message]) => Self::NegMsg {
+                subscription: subscription(id)?,
+                message: negentropy(message)?,
             },
-            ("NEG-ERR", [subscription, message, rest @ ..]) if rest.len() <= 1 => Self::NegErr {
-                subscription: string(subscription)?,
+            ("NEG-ERR", [id, message, rest @ ..]) if rest.len() <= 1 => Self::NegErr {
+                subscription: subscription(id)?,
                 message: string(message)?,
                 max_records: rest.first().map(Value::integer).transpose()?,
             },
@@ -232,10 +235,9 @@ impl RelayMessage {
         encoder.text(&self.to_json())
     }
 
-    /// Encode one WebSocket text message. The fields are written as they
-    /// are, so a message that breaks a constraint documented on its variant,
-    /// such as an event with an empty tag or an empty Negentropy message,
-    /// encodes but a client rejects it.
+    /// Encode one WebSocket text message. The field types hold only values
+    /// that NIP-01 allows, so [`RelayMessage::parse`] accepts every encoded
+    /// message and decodes it to an equal one.
     pub fn to_json(&self) -> String {
         let mut out = String::new();
         match self {
@@ -310,7 +312,7 @@ impl RelayMessage {
                 out.push_str("[\"NEG-MSG\",");
                 quote(&mut out, subscription);
                 out.push_str(",\"");
-                write_hex(&mut out, message);
+                write_hex(&mut out, message.as_bytes());
                 out.push('"');
             }
             Self::NegErr {

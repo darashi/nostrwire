@@ -4,7 +4,7 @@ mod store;
 
 use nostrwire::relay::Encoder;
 use nostrwire::relay::{Connection, Received};
-use nostrwire::{ClientMessage, Event, Filter, RelayMessage};
+use nostrwire::{ClientMessage, Event, Filters, RelayMessage, SubscriptionId};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -23,7 +23,7 @@ enum Outgoing {
 
 struct Peer {
     outbox: SyncSender<Outgoing>,
-    subscriptions: HashMap<String, Vec<Filter>>,
+    subscriptions: HashMap<SubscriptionId, Filters>,
 }
 
 #[derive(Default)]
@@ -68,14 +68,17 @@ impl Relay {
             }
             for (subscription, filters) in &peer.subscriptions {
                 if filters.iter().any(|filter| matches(filter, &event)) {
-                    replies.push(RelayMessage::event(subscription, Arc::clone(&event)));
+                    replies.push(RelayMessage::event(
+                        subscription.clone(),
+                        Arc::clone(&event),
+                    ));
                 }
             }
             replies.is_empty() || peer.outbox.try_send(Outgoing::Messages(replies)).is_ok()
         });
     }
 
-    fn subscribe(&mut self, id: usize, subscription: String, filters: Vec<Filter>) {
+    fn subscribe(&mut self, id: usize, subscription: SubscriptionId, filters: Filters) {
         let Some(peer) = self.peers.get_mut(&id) else {
             return;
         };
@@ -83,7 +86,7 @@ impl Relay {
             .store
             .history(&filters)
             .into_iter()
-            .map(|event| RelayMessage::event(&subscription, Arc::clone(event)))
+            .map(|event| RelayMessage::event(subscription.clone(), Arc::clone(event)))
             .collect();
         peer.subscriptions.insert(subscription.clone(), filters);
         replies.push(RelayMessage::eose(subscription));
@@ -184,7 +187,7 @@ fn serve(socket: &mut TcpStream, relay: &Mutex<Relay>, id: usize) -> io::Result<
         while let Some(received) = connection.receive(&mut input) {
             match received {
                 Received::Message(message) => handle_message(relay, id, message),
-                Received::Invalid(reply) => relay.lock().unwrap().reply(id, reply),
+                Received::Invalid { reply, .. } => relay.lock().unwrap().reply(id, reply),
                 Received::Opened { response, .. } => {
                     let opened = Outgoing::Opened(response, connection.encoder());
                     relay.lock().unwrap().send(id, opened);
@@ -249,6 +252,7 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nostrwire::{AuthEvent, Filter};
     use std::sync::mpsc::Receiver;
 
     fn events() -> Vec<Event> {
@@ -263,11 +267,15 @@ mod tests {
             .collect()
     }
 
-    fn filters(req: &str) -> Vec<Filter> {
+    fn filters(req: &str) -> Filters {
         let ClientMessage::Req { filters, .. } = ClientMessage::parse(req).unwrap() else {
             panic!("expected REQ");
         };
         filters
+    }
+
+    fn sid(id: &str) -> SubscriptionId {
+        SubscriptionId::new(id).unwrap()
     }
 
     fn connect(relay: &mut Relay, id: usize) -> Receiver<Outgoing> {
@@ -300,7 +308,7 @@ mod tests {
             messages(&publisher),
             [RelayMessage::ok(events[0].id, true, "")]
         );
-        let notes = "notes".to_owned();
+        let notes = sid("notes");
         relay.subscribe(
             2,
             notes.clone(),
@@ -309,8 +317,8 @@ mod tests {
         assert_eq!(
             messages(&subscriber),
             [
-                RelayMessage::event(&notes, events[0].clone()),
-                RelayMessage::eose(&notes),
+                RelayMessage::event(notes.clone(), events[0].clone()),
+                RelayMessage::eose(notes.clone()),
             ]
         );
         relay.publish(1, events[0].clone());
@@ -325,7 +333,7 @@ mod tests {
         relay.publish(1, events[5].clone());
         assert_eq!(
             messages(&subscriber),
-            [RelayMessage::event(&notes, events[5].clone())]
+            [RelayMessage::event(notes.clone(), events[5].clone())]
         );
         assert!(subscriber.try_recv().is_err());
 
@@ -334,7 +342,7 @@ mod tests {
             notes.clone(),
             filters(r#"["REQ","notes",{"kinds":[0]}]"#),
         );
-        assert_eq!(messages(&subscriber), [RelayMessage::eose(&notes)]);
+        assert_eq!(messages(&subscriber), [RelayMessage::eose(notes.clone())]);
         relay.publish(1, events[1].clone());
         assert!(subscriber.try_recv().is_err());
         let closed = RelayMessage::closed(notes, "invalid: bad filter");
@@ -389,20 +397,20 @@ mod tests {
         assert_eq!(
             messages(&replies),
             [
-                RelayMessage::event("s", events[6].clone()),
-                RelayMessage::eose("s"),
+                RelayMessage::event(sid("s"), events[6].clone()),
+                RelayMessage::eose(sid("s")),
             ]
         );
         request(
             r#"["COUNT","s",{"search":"NEW","limit":0},{"search":"VERSION"},{"kinds":[20001,30001]}]"#,
         );
-        assert_eq!(messages(&replies), [RelayMessage::count("s", 2)]);
+        assert_eq!(messages(&replies), [RelayMessage::count(sid("s"), 2)]);
 
         for i in [2, 7] {
             handle_message(&relay, 1, ClientMessage::Event(events[i].clone()));
             let mut expected = vec![RelayMessage::ok(events[i].id, true, "")];
             if i == 7 {
-                expected.push(RelayMessage::event("s", events[i].clone()));
+                expected.push(RelayMessage::event(sid("s"), events[i].clone()));
             }
             assert_eq!(messages(&replies), expected);
         }
@@ -412,11 +420,12 @@ mod tests {
     fn authentication_and_sync_do_not_publish_or_change_subscriptions() {
         let mut relay = Relay::default();
         let replies = connect(&mut relay, 1);
-        relay.subscribe(1, "s".into(), vec![Filter::default()]);
-        assert_eq!(messages(&replies), [RelayMessage::eose("s")]);
+        relay.subscribe(1, sid("s"), [Filter::default()].into());
+        assert_eq!(messages(&replies), [RelayMessage::eose(sid("s"))]);
         let relay = Mutex::new(relay);
         let mut auth = events().remove(0);
-        auth.kind = 22242;
+        auth.kind = AuthEvent::KIND;
+        let auth = AuthEvent::try_from(auth).unwrap();
         let id = auth.id;
         handle_message(&relay, 1, ClientMessage::Auth(auth.clone()));
         assert_eq!(
@@ -427,7 +436,7 @@ mod tests {
                 "invalid: no authentication challenge was issued"
             )]
         );
-        relay.lock().unwrap().publish(1, auth);
+        relay.lock().unwrap().publish(1, auth.into_event());
         assert_eq!(
             messages(&replies),
             [RelayMessage::ok(
@@ -443,7 +452,7 @@ mod tests {
                 matches!(messages(&replies).as_slice(), [RelayMessage::NegErr {subscription, ..}] if subscription == "s")
             );
         }
-        handle_message(&relay, 1, ClientMessage::NegClose("s".into()));
+        handle_message(&relay, 1, ClientMessage::NegClose(sid("s")));
         assert!(replies.try_recv().is_err());
         assert!(
             relay.lock().unwrap().peers[&1]

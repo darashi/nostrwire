@@ -1,6 +1,6 @@
 //! A Nostr client that publishes a note, reads recent notes and closes.
 use nostrwire::client::{Connection, Received};
-use nostrwire::{ClientMessage, Filter, RelayMessage};
+use nostrwire::{ClientMessage, Filter, RelayMessage, SubscriptionId};
 use std::hash::{BuildHasher, RandomState};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
@@ -41,6 +41,7 @@ fn main() -> io::Result<()> {
     let Ok(ClientMessage::Event(note)) = ClientMessage::parse(line) else {
         unreachable!("the fixture is a signed EVENT");
     };
+    let request = SubscriptionId::new("notes").expect("a short literal ID is valid");
     let mut buffer = [0; 8192];
     loop {
         let size = match socket.read(&mut buffer) {
@@ -67,10 +68,10 @@ fn main() -> io::Result<()> {
                             let mut notes = Filter::default();
                             notes.kinds = Some([1].into());
                             notes.limit = Some(10);
-                            let req = ClientMessage::req("notes", [notes]);
+                            let req = ClientMessage::req(request.clone(), [notes]);
                             socket.write_all(&req.to_frame(connection.encoder()))?;
                         }
-                        RelayMessage::Eose { subscription, .. } if subscription == "notes" => {
+                        RelayMessage::Eose { subscription, .. } if subscription == request => {
                             // Keep reading until the relay answers the Close. A
                             // repeated EOSE finds the Close already sent.
                             if let Ok(close) = connection.close(1000, "") {
@@ -80,7 +81,9 @@ fn main() -> io::Result<()> {
                         _ => {}
                     }
                 }
-                Received::Invalid(error) => eprintln!("Invalid relay message: {error}"),
+                Received::Invalid { error, text } => {
+                    eprintln!("Invalid relay message ({error}): {text}");
+                }
                 Received::Write(bytes) => socket.write_all(&bytes)?,
                 Received::WriteAndClose(bytes) => {
                     finish(&mut socket, &bytes)?;

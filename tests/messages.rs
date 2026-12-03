@@ -1,5 +1,13 @@
-use nostrwire::{ClientMessage, Event, Filter, ParseError, RelayMessage};
+use nostrwire::{
+    AuthEvent, ClientMessage, Event, Filter, NegentropyMessage, ParseError, Rejection,
+    RelayMessage, SubscriptionId, Tag, TagName,
+};
+use std::collections::BTreeSet;
 use std::sync::Arc;
+
+fn sid(id: &str) -> SubscriptionId {
+    SubscriptionId::new(id).unwrap()
+}
 
 fn event(index: usize) -> Event {
     let line = include_str!("data/events.jsonl")
@@ -12,18 +20,41 @@ fn event(index: usize) -> Event {
     event
 }
 
+// The command name of an encoded message.
+fn command(json: &str) -> &str {
+    json.split('"').nth(1).unwrap()
+}
+
+fn negentropy(bytes: &[u8]) -> NegentropyMessage {
+    NegentropyMessage::try_from(bytes.to_vec()).unwrap()
+}
+
+fn tag(name: &str) -> TagName {
+    TagName::new(name).unwrap()
+}
+
+// An event with boundary tags: a name alone, and empty strings.
+fn tagged() -> Event {
+    let mut event = event(1);
+    event.tags = vec![
+        Tag::try_from(vec![String::new()]).unwrap(),
+        Tag::new("e", ["", "wss://relay.example/"]),
+    ];
+    event
+}
+
 fn full_filter() -> Filter {
     let note = event(0);
     let mut filter = Filter::default();
     filter.ids = Some([note.id, [0; 32]].into());
     filter.authors = Some([note.pubkey].into());
     filter.kinds = Some([0, 1, 30023].into());
+    filter.e_tags = Some([note.id].into());
+    filter.p_tags = Some(BTreeSet::new());
     filter
         .tags
-        .insert("e".into(), [nostrwire::hex::encode(&note.id)].into());
-    filter
-        .tags
-        .insert("t".into(), ["rust".into(), "a\"b".into()].into());
+        .insert(tag("t"), ["rust".into(), "a\"b".into()].into());
+    filter.tags.insert(tag("E"), BTreeSet::new());
     filter.since = Some(-5);
     filter.until = Some(1_700_000_000);
     filter.limit = Some(0);
@@ -34,31 +65,50 @@ fn full_filter() -> Filter {
 #[test]
 fn every_client_message_round_trips_through_json() {
     let mut auth = event(0);
-    auth.kind = 22242;
+    auth.kind = AuthEvent::KIND;
     let mut kinds = Filter::default();
     kinds.kinds = Some([1].into());
     let messages = [
         ClientMessage::Event(event(0)),
-        ClientMessage::Auth(auth),
-        ClientMessage::req("notes", [Filter::default()]),
-        ClientMessage::req("notes", [full_filter(), kinds.clone()]),
-        ClientMessage::close("notes"),
-        ClientMessage::count("q", [kinds.clone()]),
+        ClientMessage::Event(tagged()),
+        ClientMessage::Auth(AuthEvent::try_from(auth).unwrap()),
+        ClientMessage::req(sid("notes"), [Filter::default()]),
+        ClientMessage::req(sid("notes"), [full_filter(), kinds.clone()]),
+        ClientMessage::close(sid("notes")),
+        ClientMessage::close(sid(&"🚀".repeat(64))),
+        ClientMessage::count(sid("q"), [kinds.clone()]),
         ClientMessage::NegOpen {
-            subscription: "sync".into(),
+            subscription: sid("sync"),
             filter: kinds,
-            message: vec![0x61, 0, 0, 2, 0],
+            message: negentropy(&[0x61, 0, 0, 2, 0]),
         },
         ClientMessage::NegMsg {
-            subscription: "sync".into(),
-            message: vec![0x61, 0xaf],
+            subscription: sid("sync"),
+            message: negentropy(&[0x61, 0xaf]),
         },
-        ClientMessage::NegClose("sync".into()),
+        ClientMessage::NegMsg {
+            subscription: sid("sync"),
+            message: negentropy(&[0x61]),
+        },
+        ClientMessage::NegClose(sid("sync")),
     ];
+    let mut commands = BTreeSet::new();
     for message in messages {
         let json = message.to_json();
+        commands.insert(command(&json).to_owned());
         assert_eq!(ClientMessage::parse(&json), Ok(message), "{json}");
     }
+    let every = [
+        "AUTH",
+        "CLOSE",
+        "COUNT",
+        "EVENT",
+        "NEG-CLOSE",
+        "NEG-MSG",
+        "NEG-OPEN",
+        "REQ",
+    ];
+    assert_eq!(commands, every.map(str::to_owned).into());
 }
 
 #[test]
@@ -82,40 +132,81 @@ fn client_messages_encode_as_nip01_json() {
     let mut filter = Filter::default();
     filter.kinds = Some([1].into());
     filter.limit = Some(10);
-    filter.tags.insert("t".into(), ["rust".into()].into());
+    filter.tags.insert(tag("t"), ["rust".into()].into());
     assert_eq!(
-        ClientMessage::req("notes", [filter, Filter::default()]).to_json(),
+        ClientMessage::req(sid("notes"), [filter, Filter::default()]).to_json(),
         r##"["REQ","notes",{"kinds":[1],"#t":["rust"],"limit":10},{}]"##
     );
     assert_eq!(
-        ClientMessage::close("notes").to_json(),
+        ClientMessage::close(sid("notes")).to_json(),
         r#"["CLOSE","notes"]"#
     );
     assert_eq!(
-        ClientMessage::NegClose("s".into()).to_json(),
+        ClientMessage::NegClose(sid("s")).to_json(),
         r#"["NEG-CLOSE","s"]"#
     );
+}
+
+#[test]
+fn tag_conditions_encode_in_letter_order() {
+    let mut filter = Filter::default();
+    for name in ["q", "a", "Z", "f", "P", "E"] {
+        filter.tags.insert(tag(name), [name.to_owned()].into());
+    }
+    filter.e_tags = Some([[1; 32]].into());
+    filter.p_tags = Some(BTreeSet::new());
+    let json = filter.to_json();
+    assert_eq!(
+        json,
+        format!(
+            r##"{{"#E":["E"],"#P":["P"],"#Z":["Z"],"#a":["a"],"#e":["{}"],"#f":["f"],"#p":[],"#q":["q"]}}"##,
+            "01".repeat(32)
+        )
+    );
+    assert_eq!(Filter::from_json(&json), Ok(filter));
+}
+
+#[test]
+fn tag_names_are_checked_like_filter_fields() {
+    for valid in ["t", "E", "P", "z", "A"] {
+        assert_eq!(tag(valid).as_str(), valid);
+    }
+    for invalid in ["e", "p", "", "ab", "#t", "1", "é"] {
+        assert_eq!(TagName::new(invalid), Err(ParseError::UnknownFilterField));
+        if !matches!(invalid, "e" | "p") {
+            assert_eq!(
+                Filter::from_json(&format!(r##"{{"#{invalid}":[]}}"##)),
+                Err(ParseError::UnknownFilterField),
+                "{invalid}"
+            );
+        }
+    }
+    // The values of #e and #p are lowercase hex IDs and keys.
+    for invalid in [r##"{"#e":["abc"]}"##, r##"{"#p":["AB"]}"##] {
+        assert_eq!(Filter::from_json(invalid), Err(ParseError::InvalidHex));
+    }
 }
 
 #[test]
 fn every_relay_message_round_trips_through_json() {
     let registers = Box::new(std::array::from_fn(|i| i as u8));
     let mut messages = vec![
-        RelayMessage::event("notes", Arc::new(event(0))),
+        RelayMessage::event(sid("notes"), Arc::new(event(0))),
         RelayMessage::auth("challenge \"x\""),
         RelayMessage::notice("hi\n"),
-        RelayMessage::eose("s"),
+        RelayMessage::eose(sid("s")),
+        RelayMessage::event(sid(&"字".repeat(64)), tagged()),
         RelayMessage::Eose {
-            subscription: "s".into(),
+            subscription: sid("s"),
             hints: Some(vec![]),
         },
         RelayMessage::Eose {
-            subscription: "s".into(),
+            subscription: sid("s"),
             hints: Some(vec!["auth".into(), "more".into()]),
         },
         RelayMessage::NegMsg {
-            subscription: "sync".into(),
-            message: vec![0x61, 0, 0xff],
+            subscription: sid("sync"),
+            message: negentropy(&[0x61, 0, 0xff]),
         },
     ];
     for accepted in [false, true] {
@@ -127,7 +218,7 @@ fn every_relay_message_round_trips_through_json() {
                 params: params.clone(),
             });
             messages.push(RelayMessage::Closed {
-                subscription: "notes".into(),
+                subscription: sid("notes"),
                 message: "error: x".into(),
                 params,
             });
@@ -136,7 +227,7 @@ fn every_relay_message_round_trips_through_json() {
     for approximate in [None, Some(false), Some(true)] {
         for hll in [None, Some(registers.clone())] {
             messages.push(RelayMessage::Count {
-                subscription: "q".into(),
+                subscription: sid("q"),
                 count: u64::MAX,
                 approximate,
                 hll,
@@ -145,15 +236,21 @@ fn every_relay_message_round_trips_through_json() {
     }
     for max_records in [None, Some(50)] {
         messages.push(RelayMessage::NegErr {
-            subscription: "sync".into(),
+            subscription: sid("sync"),
             message: "blocked: too big".into(),
             max_records,
         });
     }
+    let mut commands = BTreeSet::new();
     for message in messages {
         let json = message.to_json();
+        commands.insert(command(&json).to_owned());
         assert_eq!(RelayMessage::parse(&json), Ok(message), "{json}");
     }
+    let every = [
+        "AUTH", "CLOSED", "COUNT", "EOSE", "EVENT", "NEG-ERR", "NEG-MSG", "NOTICE", "OK",
+    ];
+    assert_eq!(commands, every.map(str::to_owned).into());
 }
 
 #[test]
@@ -210,10 +307,7 @@ fn malformed_relay_messages_name_the_problem() {
             r#"["COUNT","q",{"count":1,"approximate":"yes"}]"#,
             ParseError::WrongType("a boolean"),
         ),
-        (
-            r#"["NEG-MSG","s",""]"#,
-            ParseError::Shape("expected a non-empty hex-encoded Negentropy message"),
-        ),
+        (r#"["NEG-MSG","s",""]"#, ParseError::EmptyNegentropyMessage),
         (r#"["EVENT","s",{}]"#, ParseError::MissingField("tags")),
     ] {
         assert_eq!(RelayMessage::parse(text), Err(expected), "{text}");
@@ -236,6 +330,49 @@ fn malformed_relay_messages_name_the_problem() {
     // Unknown COUNT fields are left for future NIPs.
     assert_eq!(
         RelayMessage::parse(r#"["COUNT","q",{"count":2,"extra":null}]"#),
-        Ok(RelayMessage::count("q", 2))
+        Ok(RelayMessage::count(sid("q"), 2))
     );
+}
+
+#[test]
+fn subscription_ids_follow_nip01_in_both_directions() {
+    let longest = "字".repeat(64);
+    assert_eq!(sid(&longest), longest.as_str());
+    let event = event(0).to_json();
+    for invalid in [String::new(), "字".repeat(65)] {
+        assert_eq!(
+            SubscriptionId::new(invalid.as_str()),
+            Err(ParseError::InvalidSubscriptionId)
+        );
+        // A relay rejects the ID with the same error as the constructor.
+        assert_eq!(
+            ClientMessage::parse(&format!(r#"["REQ","{invalid}",{{}}]"#)),
+            Err(Rejection {
+                error: ParseError::InvalidSubscriptionId,
+                reply: RelayMessage::notice("invalid subscription ID"),
+            })
+        );
+        // A client rejects it in every relay message that carries one.
+        for text in [
+            format!(r#"["EVENT","{invalid}",{event}]"#),
+            format!(r#"["EOSE","{invalid}"]"#),
+            format!(r#"["CLOSED","{invalid}",""]"#),
+            format!(r#"["COUNT","{invalid}",{{"count":1}}]"#),
+            format!(r#"["NEG-MSG","{invalid}","61"]"#),
+            format!(r#"["NEG-ERR","{invalid}",""]"#),
+        ] {
+            assert_eq!(
+                RelayMessage::parse(&text),
+                Err(ParseError::InvalidSubscriptionId),
+                "{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn empty_tags_are_rejected_by_the_constructor_and_the_parser() {
+    assert_eq!(Tag::try_from(Vec::new()), Err(ParseError::EmptyTag));
+    let json = tagged().to_json().replacen(r#"[""]"#, "[]", 1);
+    assert_eq!(Event::from_json(&json), Err(ParseError::EmptyTag));
 }

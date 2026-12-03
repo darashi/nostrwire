@@ -1,0 +1,84 @@
+use crate::ParseError;
+use alloc::sync::Arc;
+use core::borrow::Borrow;
+use core::fmt;
+use core::ops::Deref;
+
+/// A NIP-01 subscription ID: a non-empty string of at most 64 characters.
+///
+/// Requests, their replies and NIP-77 sessions carry one, so every message
+/// that encodes one is accepted by the peer. A relay echoes the ID it received
+/// into its replies without checking it again, and a client checks a literal
+/// ID once:
+///
+/// ```
+/// use nostrwire::{ClientMessage, Filter, RelayMessage, SubscriptionId};
+///
+/// let id = SubscriptionId::new("notes").unwrap();
+/// let req = ClientMessage::req(id.clone(), [Filter::default()]);
+/// assert_eq!(req.to_json(), r#"["REQ","notes",{}]"#);
+/// assert_eq!(RelayMessage::eose(id).to_json(), r#"["EOSE","notes"]"#);
+/// assert!(SubscriptionId::new("").is_err());
+/// assert!(SubscriptionId::new("字".repeat(65)).is_err());
+/// ```
+///
+/// Cloning it is cheap, so a relay can put it in every `EVENT` it delivers.
+/// It compares, orders, hashes and borrows as its `str`, so a
+/// `HashMap<SubscriptionId, _>` can also be looked up with a `&str`. A plain
+/// string is not an ID:
+///
+/// ```compile_fail,E0308
+/// nostrwire::ClientMessage::close("notes");
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SubscriptionId(Arc<str>);
+
+impl SubscriptionId {
+    /// Check that `id` is non-empty and at most 64 characters long, as parsing
+    /// does for every subscription ID. Otherwise return
+    /// [`ParseError::InvalidSubscriptionId`].
+    pub fn new(id: impl AsRef<str>) -> Result<Self, ParseError> {
+        let id = id.as_ref();
+        if id.is_empty() || id.chars().count() > 64 {
+            return Err(ParseError::InvalidSubscriptionId);
+        }
+        Ok(Self(id.into()))
+    }
+
+    /// The ID as a string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Deref for SubscriptionId {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Borrow<str> for SubscriptionId {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for SubscriptionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl PartialEq<str> for SubscriptionId {
+    fn eq(&self, other: &str) -> bool {
+        &*self.0 == other
+    }
+}
+
+impl PartialEq<&str> for SubscriptionId {
+    fn eq(&self, other: &&str) -> bool {
+        &*self.0 == *other
+    }
+}

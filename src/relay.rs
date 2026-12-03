@@ -19,7 +19,7 @@
 use crate::prelude::*;
 use crate::websocket::http::{self, Deflate, PERMESSAGE_DEFLATE, has_token, window_bits};
 use crate::websocket::{self, Event, Limits, OPCODE_PING, ProtocolError, Session};
-use crate::{ClientMessage, RelayMessage};
+use crate::{ClientMessage, ParseError, Rejection, RelayMessage};
 use core::fmt;
 
 const DEFAULT_HTTP_GET_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\n\
@@ -34,8 +34,16 @@ const BAD: &str = "400 Bad Request";
 pub enum Received {
     /// A complete Nostr client message for the application.
     Message(ClientMessage),
-    /// A malformed Nostr message. The relay can send this error reply.
-    Invalid(RelayMessage),
+    /// A malformed Nostr message. Send the reply and continue.
+    Invalid {
+        /// The reply to send: a `NOTICE`, an `OK` for an event whose ID could
+        /// be read, or a `CLOSED` or `NEG-ERR` for the request's subscription.
+        reply: RelayMessage,
+        /// What is wrong with the message.
+        error: ParseError,
+        /// The message as received.
+        text: String,
+    },
     /// A WebSocket upgrade. Write the response and continue. From now on,
     /// encode outgoing messages with [`Connection::encoder`].
     Opened {
@@ -223,7 +231,7 @@ impl Connection {
                 Some(match event {
                     Event::Text(text) => match ClientMessage::parse(&text) {
                         Ok(message) => Received::Message(message),
-                        Err(reply) => Received::Invalid(reply),
+                        Err(Rejection { error, reply }) => Received::Invalid { reply, error, text },
                     },
                     Event::Write(bytes) => Received::Write(bytes),
                     Event::WriteAndClose(bytes) => Received::WriteAndClose(bytes),

@@ -15,7 +15,7 @@ Create one `nostrwire::relay::Connection::default()` per client socket.
 | `nostrwire::relay::Received` | Application action |
 | --- | --- |
 | `Message(message)` | Handle the decoded `ClientMessage`, including authentication, count, and reconciliation requests. |
-| `Invalid(reply)` | The Nostr message was malformed. Write `reply.to_frame(connection.encoder())` to send the error response. |
+| `Invalid { reply, error, text }` | The Nostr message `text` was malformed. Write `reply.to_frame(connection.encoder())` to send the error response. The `ParseError` names the problem. |
 | `Opened { response, headers, path }` | Write the HTTP upgrade response, then continue. The headers include proxy fields such as `x-forwarded-for`. From now on, encode outgoing messages with `connection.encoder()`. |
 | `HttpGet { headers, path, default_response }` | For an ordinary GET, such as a NIP-11 request with `Accept: application/nostr+json`, write the default response or choose an HTTP response using the headers, then close the socket. |
 | `Write(bytes)` | Write these bytes (a Pong), then continue. |
@@ -26,14 +26,14 @@ At EOF, call `connection.receive_eof()`. Write any bytes it returns before closi
 
 ### Send to a client
 
-Call `to_frame(encoder)` on a `RelayMessage`. The encoder compresses the frame when the client agreed to permessage-deflate. Constructors such as `RelayMessage::ok`, `eose`, `closed`, `notice`, `count` and `event` leave the optional fields empty.
+Call `to_frame(encoder)` on a `RelayMessage`. The encoder compresses the frame when the client agreed to permessage-deflate. Constructors such as `RelayMessage::ok`, `eose`, `closed`, `notice`, `count` and `event` leave the optional fields empty. Replies take the `SubscriptionId` from the client's request, which was checked when it was parsed.
 
 ```rust
 use std::io::{self, Write};
-use nostrwire::{RelayMessage, relay::Encoder};
+use nostrwire::{RelayMessage, SubscriptionId, relay::Encoder};
 
-fn send_eose(socket: &mut impl Write, encoder: Encoder, subscription: &str) -> io::Result<()> {
-    socket.write_all(&RelayMessage::eose(subscription).to_frame(encoder))
+fn send_eose(socket: &mut impl Write, encoder: Encoder, id: &SubscriptionId) -> io::Result<()> {
+    socket.write_all(&RelayMessage::eose(id.clone()).to_frame(encoder))
 }
 ```
 
@@ -78,7 +78,7 @@ The `seed` is 32 secret random bytes, fresh for each connection. A client must m
 | `nostrwire::client::Received` | Application action |
 | --- | --- |
 | `Message(message)` | Handle the decoded `RelayMessage`. Call `Event::verify` on events from relays you do not trust. |
-| `Invalid(error)` | The relay sent a malformed or unknown message. The `ParseError` names the problem. The connection stays open. |
+| `Invalid { error, text }` | The relay sent a malformed or unknown message `text`. The `ParseError` names the problem. The connection stays open. |
 | `Opened { headers }` | The relay accepted the upgrade. From now on, encode outgoing messages with `connection.encoder()`. |
 | `Refused { status, headers }` | The relay answered with a final HTTP status other than 101, such as 404 or a redirect with a `location` header. Close the socket. Interim 1xx responses before it, such as 103 Early Hints, are skipped. |
 | `Write(bytes)` | Write these bytes (a Pong), then continue. |
@@ -89,16 +89,16 @@ Frames that arrive in the same read as the upgrade response are kept and decoded
 
 ### Send to a relay
 
-Call `to_frame(encoder)` on a `ClientMessage`. The frame is masked, and compressed when the relay agreed to permessage-deflate. `ClientMessage::req`, `count` and `close` build the common requests, and `Filter::default()` with its fields set builds a filter.
+Call `to_frame(encoder)` on a `ClientMessage`. The frame is masked, and compressed when the relay agreed to permessage-deflate. `ClientMessage::req`, `count` and `close` build the common requests, and `Filter::default()` with its fields set builds a filter. `SubscriptionId::new` checks that an ID is non-empty and at most 64 characters, as NIP-01 requires.
 
 ```rust
-use nostrwire::{ClientMessage, Filter, client};
+use nostrwire::{ClientMessage, Filter, SubscriptionId, client};
 
 let mut connection = client::Connection::new("wss://relay.example/", [7; 32]).unwrap();
 let mut notes = Filter::default();
 notes.kinds = Some([1].into());
 notes.limit = Some(10);
-let req = ClientMessage::req("notes", [notes]);
+let req = ClientMessage::req(SubscriptionId::new("notes").unwrap(), [notes]);
 assert_eq!(req.to_json(), r#"["REQ","notes",{"kinds":[1],"limit":10}]"#);
 let frame = req.to_frame(connection.encoder());
 assert_eq!(frame[1] & 0x80, 0x80); // masked
@@ -118,11 +118,11 @@ When the application performs the HTTP upgrade itself, use `client::Connection::
 
 ## Messages without a WebSocket
 
-When using a WebSocket implementation that handles text messages, use the JSON functions directly. A relay uses `ClientMessage::parse` and `RelayMessage::to_json`. A client uses `ClientMessage::to_json` and `RelayMessage::parse`. Parsing checks the message structure. Use `Event::verify` to verify the event ID and BIP-340 signature. `Event::from_json` returns a `ParseError` whose variants name the problem and whose text fits after an `invalid: ` prefix.
+When using a WebSocket implementation that handles text messages, use the JSON functions directly. A relay uses `ClientMessage::parse` and `RelayMessage::to_json`. For a malformed message, `ClientMessage::parse` returns a `Rejection` with the `ParseError` and the `reply` to send. A client uses `ClientMessage::to_json` and `RelayMessage::parse`. Parsing checks the message structure. Use `Event::verify` to verify the event ID and BIP-340 signature. `Event::from_json` returns a `ParseError` whose variants name the problem and whose text fits after an `invalid: ` prefix.
 
 ## Match events and IDs
 
-`Filter::matches(&event)` checks the NIP-01 conditions: IDs, authors, kinds, `since`, `until` and single-letter tags. It ignores `limit`, which applies to the initial query, and `search`, whose meaning NIP-50 leaves to the relay. A `REQ` matches an event when any of its filters does. `Filter::to_json` encodes a filter with tag conditions as `"#t":[...]`, and `Filter::from_json` decodes one.
+`Filter::matches(&event)` checks the NIP-01 conditions: IDs, authors, kinds, `since`, `until` and single-letter tags. It ignores `limit`, which applies to the initial query, and `search`, whose meaning NIP-50 leaves to the relay. A `REQ` matches an event when any of its filters does. `Filter::tags` maps a `TagName`, one ASCII letter other than `e` and `p`, to the accepted values, and `Filter::e_tags` and `Filter::p_tags` hold the event IDs and public keys of `#e` and `#p` as bytes. `Filter::to_json` encodes the tag conditions as `"#t":[...]` fields in letter order, and `Filter::from_json` decodes them.
 
 `nostrwire::hex::encode` and `nostrwire::hex::decode::<32>` convert IDs, public keys and signatures to and from the lowercase hex that NIP-01 requires.
 
@@ -130,11 +130,11 @@ When using a WebSocket implementation that handles text messages, use the JSON f
 
 | NIP | Client to relay | Relay to client |
 | --- | --- | --- |
-| [42 — Authentication](https://github.com/nostr-protocol/nips/blob/master/42.md) | `ClientMessage::Auth` carries a kind-22242 event. | `RelayMessage::Auth` carries the challenge. The relay acknowledges the signed response with `Ok`. |
+| [42 — Authentication](https://github.com/nostr-protocol/nips/blob/master/42.md) | `ClientMessage::Auth` carries an `AuthEvent`, which `AuthEvent::try_from(event)` builds only from a kind-22242 event. | `RelayMessage::Auth` carries the challenge. The relay acknowledges the signed response with `Ok`. |
 | [45 — Counting](https://github.com/nostr-protocol/nips/blob/master/45.md) | `ClientMessage::Count` carries the request ID and filters. The relay counts the union of the matches. | `RelayMessage::Count` carries the count and optional estimate flag and HyperLogLog registers. `Closed` refuses a count. |
 | [50 — Search](https://github.com/nostr-protocol/nips/blob/master/50.md) | `Filter::search` contains the query string, including any `key:value` terms. | Matching events arrive through the subscription. |
 | [67 — EOSE hints](https://github.com/nostr-protocol/nips/blob/master/67.md) | | `RelayMessage::Eose { hints: Some(..) }` carries a list such as `["more"]`, and `None` when the relay omitted it. A relay sends the authentication challenge before an `auth` hint. |
-| [77 — Negentropy](https://github.com/nostr-protocol/nips/blob/master/77.md) | `NegOpen`, `NegMsg`, and `NegClose` identify a reconciliation session. The codec carries the payload as bytes, including the protocol version. | `NegMsg` carries the bytes from the reconciliation engine. `NegErr` ends the session with a reason and an optional record limit. |
+| [77 — Negentropy](https://github.com/nostr-protocol/nips/blob/master/77.md) | `NegOpen`, `NegMsg`, and `NegClose` identify a reconciliation session. The codec carries the payload as a `NegentropyMessage`, the bytes from the reconciliation engine starting with the protocol version, so it is never empty. | `NegMsg` carries a `NegentropyMessage` too. `NegErr` ends the session with a reason and an optional record limit. |
 
 For authentication, a relay keeps the challenge on the connection that issued it. Before accepting an `Auth` event, it calls `Event::verify` and checks the timestamp, challenge tag, and relay URL. It records each authenticated public key on that connection and keeps authentication events out of subscriptions.
 
