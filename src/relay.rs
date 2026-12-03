@@ -18,8 +18,9 @@
 //! ```
 use crate::prelude::*;
 use crate::websocket::http::{self, Deflate, PERMESSAGE_DEFLATE, has_token, window_bits};
-use crate::websocket::{self, Encoder, Event, Limits, OPCODE_PING, ProtocolError, Session};
+use crate::websocket::{self, Event, Limits, OPCODE_PING, ProtocolError, Session};
 use crate::{ClientMessage, RelayMessage};
+use core::fmt;
 
 const DEFAULT_HTTP_GET_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\n\
     Content-Type: text/plain; charset=utf-8\r\n\
@@ -76,6 +77,39 @@ pub enum Received {
     },
 }
 
+/// Encodes outgoing frames for one relay-side connection. Get it from
+/// [`Connection::encoder`] and pass it to [`RelayMessage::to_frame`]. Relay
+/// frames are not masked.
+///
+/// Each message is compressed on its own, without referring to earlier ones.
+/// The encoder is deterministic, so equal relay encoders produce equal
+/// frames, and a relay can encode a broadcast once per distinct encoder and
+/// write the same bytes to many connections.
+///
+/// The encoder is `Copy`, so a writer thread can keep its own.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Encoder(websocket::Encoder);
+
+impl fmt::Debug for Encoder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl Encoder {
+    /// Whether this encoder compresses messages.
+    pub fn compresses(&self) -> bool {
+        self.0.compresses()
+    }
+
+    /// Encode arbitrary text as one text frame, for a message that
+    /// [`RelayMessage`] does not model. Short messages, and messages that do
+    /// not get smaller, are sent uncompressed.
+    pub fn text(&self, text: &str) -> Vec<u8> {
+        self.0.text(text)
+    }
+}
+
 enum Path {
     Exact(String),
     Any,
@@ -107,7 +141,7 @@ impl Default for Connection {
             limits: Limits::default(),
             path: Path::Exact("/".into()),
             accept_deflate: false,
-            encoder: Encoder::relay(),
+            encoder: Encoder(websocket::Encoder::relay()),
         }
     }
 }
@@ -117,7 +151,7 @@ impl Connection {
     /// compression.
     pub fn upgraded() -> Self {
         Self {
-            state: State::Open(Session::new(Encoder::relay(), None)),
+            state: State::Open(Session::new(websocket::Encoder::relay(), None)),
             ..Self::default()
         }
     }
@@ -172,9 +206,9 @@ impl Connection {
                     Ok((received @ Received::Opened { .. }, deflate)) => {
                         let inflate = deflate.as_ref().map(|d| d.inflate_keeps_window);
                         if let Some(deflate) = deflate {
-                            self.encoder = Encoder::relay().compressing(deflate.window_bits);
+                            self.encoder = Encoder(self.encoder.0.compressing(deflate.window_bits));
                         }
-                        self.state = State::Open(Session::new(self.encoder, inflate));
+                        self.state = State::Open(Session::new(self.encoder.0, inflate));
                         received
                     }
                     Ok((received, _)) => received,
@@ -224,14 +258,16 @@ impl Connection {
     /// Encode a Ping frame, for example to keep an idle connection alive. The
     /// payload is at most 125 bytes.
     pub fn ping(&self, payload: &[u8]) -> Result<Vec<u8>, ProtocolError> {
-        self.encoder.control(OPCODE_PING, payload)
+        self.encoder.0.control(OPCODE_PING, payload)
     }
 
     /// Encode a Close frame to end the connection, such as 1008 with a reason
-    /// for a policy violation. Write it, then keep reading: the client's reply
-    /// arrives as [`Received::WriteAndClose`] with no bytes. The connection
-    /// must be open, the code one an endpoint may send (1000–1003, 1007–1014
-    /// or 3000–4999) and the reason at most 123 bytes.
+    /// for a policy violation. Write it, then keep reading: the client's
+    /// reply arrives as [`Received::WriteAndClose`] with no bytes. Encode no
+    /// more messages with the [`Encoder`] after this frame, because RFC 6455
+    /// section 5.5.1 forbids data frames after a Close. The connection must
+    /// be open, the code one an endpoint may send (1000–1003, 1007–1014 or
+    /// 3000–4999) and the reason at most 123 bytes.
     pub fn close(&mut self, code: u16, reason: &str) -> Result<Vec<u8>, ProtocolError> {
         match &mut self.state {
             State::Open(session) => session.close(code, reason),

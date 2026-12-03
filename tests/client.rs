@@ -601,7 +601,19 @@ fn invalid_upgrade_responses_fail_with_1002() {
     ] {
         assert_eq!(failure(client, &*edit), Some(reason));
     }
+    // Empty list elements and empty header fields are ignored.
+    let empty_field = |r: String| r.replace("\r\n\r\n", "\r\nSec-WebSocket-Extensions:\r\n\r\n");
+    assert_eq!(failure(connect(), &empty_field), None);
+    assert_eq!(failure(deflate(), &empty_field), None);
+    assert_eq!(
+        failure(deflate(), &|r| extension("permessage-deflate")(
+            empty_field(r)
+        )),
+        None
+    );
     for value in [
+        "permessage-deflate,",
+        ", permessage-deflate ,,",
         "permessage-deflate",
         "PerMessage-Deflate; client_no_context_takeover; server_no_context_takeover",
         "permessage-deflate; server_max_window_bits=10; client_max_window_bits=\"8\"",
@@ -658,6 +670,74 @@ fn other_http_statuses_are_refusals() {
     ));
 }
 
+#[test]
+fn interim_responses_before_the_upgrade_are_skipped() {
+    let frame = RelayMessage::notice("hi").to_frame(relay::Connection::upgraded().encoder());
+    let mut relay = relay::Connection::default().with_any_path();
+    let response = upgrade_response(&connect(), &mut relay);
+    let interim =
+        b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </a>; rel=preload\r\n\r\n";
+    let wire = [&interim[..], &response, &frame].concat();
+    for split in 0..=wire.len() {
+        let mut client = connect();
+        let mut received = client_feed(&mut client, &wire[..split]);
+        received.extend(client_feed(&mut client, &wire[split..]));
+        assert!(
+            matches!(
+                &received[..],
+                [
+                    client::Received::Opened { headers },
+                    client::Received::Message(RelayMessage::Notice(text)),
+                ] if text == "hi" && !headers.iter().any(|(name, _)| name == "link")
+            ),
+            "{split}: {received:?}"
+        );
+    }
+    // A final status after an interim one is a refusal.
+    let mut client = connect();
+    assert!(matches!(
+        &client_feed(
+            &mut client,
+            b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 404 Not Found\r\n\r\n"
+        )[..],
+        [client::Received::Refused { status: 404, .. }]
+    ));
+    // A malformed interim response fails the upgrade.
+    let mut client = connect();
+    assert!(matches!(
+        &client_feed(&mut client, b"HTTP/1.1 103 Early\0Hints\r\n\r\n")[..],
+        [client::Received::Failed { error, .. }] if error.reason == "malformed HTTP response"
+    ));
+    // Interim responses count toward the header limit, so a relay cannot
+    // stall the upgrade with an endless stream of them.
+    let mut limits = nostrwire::websocket::Limits::default();
+    limits.max_header_bytes = 1024;
+    let mut client = connect().with_limits(limits);
+    let stall = b"HTTP/1.1 100 Continue\r\n\r\n".repeat(1024 / 25 + 1);
+    let mut input = &stall[..];
+    let received: Vec<_> = std::iter::from_fn(|| client.receive(&mut input)).collect();
+    assert!(
+        matches!(
+            &received[..],
+            [client::Received::Failed { error, .. }] if error.reason == "response headers too long"
+        ),
+        "{received:?}"
+    );
+    let fits = [&b"HTTP/1.1 100 Continue\r\n\r\n"[..], &response].concat();
+    limits.max_header_bytes = fits.len();
+    let mut client = connect().with_limits(limits);
+    assert!(matches!(
+        &client_feed(&mut client, &fits)[..],
+        [client::Received::Opened { .. }]
+    ));
+    limits.max_header_bytes = fits.len() - 1;
+    let mut client = connect().with_limits(limits);
+    assert!(matches!(
+        &client_feed(&mut client, &fits)[..],
+        [client::Received::Failed { error, .. }] if error.reason == "response headers too long"
+    ));
+}
+
 // Insert a raw header line before the blank line that ends an HTTP head.
 fn with_header(head: &[u8], line: &[u8]) -> Vec<u8> {
     let end = head.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 2;
@@ -707,4 +787,29 @@ fn header_values_may_contain_obs_text_in_both_roles() {
         panic!("expected 400");
     };
     assert!(bad.starts_with(b"HTTP/1.1 400 "));
+}
+
+#[test]
+fn the_relay_ignores_empty_extension_offer_elements() {
+    for offer in [
+        "Sec-WebSocket-Extensions: , permessage-deflate,\r\n",
+        "Sec-WebSocket-Extensions:\r\nSec-WebSocket-Extensions: permessage-deflate\r\n",
+    ] {
+        let client = connect().with_deflate();
+        let request = String::from_utf8(client.request()).unwrap().replace(
+            "Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n",
+            offer,
+        );
+        let mut relay = relay::Connection::default().with_any_path().with_deflate();
+        let [relay::Received::Opened { response, .. }] =
+            &relay_feed(&mut relay, request.as_bytes())[..]
+        else {
+            panic!("expected an upgrade");
+        };
+        assert!(
+            String::from_utf8_lossy(response).contains("permessage-deflate"),
+            "{offer}"
+        );
+        assert!(relay.encoder().compresses());
+    }
 }

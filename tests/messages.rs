@@ -62,6 +62,22 @@ fn every_client_message_round_trips_through_json() {
 }
 
 #[test]
+fn filters_round_trip_through_json() {
+    for filter in [Filter::default(), full_filter()] {
+        let json = filter.to_json();
+        assert_eq!(Filter::from_json(&json), Ok(filter), "{json}");
+    }
+    assert_eq!(
+        Filter::from_json(r#"{"kinds":[1],"x":2}"#),
+        Err(ParseError::UnknownFilterField)
+    );
+    assert_eq!(
+        Filter::from_json("[]"),
+        Err(ParseError::WrongType("an object"))
+    );
+}
+
+#[test]
 fn client_messages_encode_as_nip01_json() {
     let mut filter = Filter::default();
     filter.kinds = Some([1].into());
@@ -170,6 +186,34 @@ fn malformed_relay_messages_name_the_problem() {
             ParseError::InvalidHex,
         ),
         (r#"["NEG-ERR","s","m",-1]"#, ParseError::InvalidInteger),
+        (
+            &format!(r#"["OK","{id}",true,"m","p","q"]"#),
+            ParseError::Shape("unknown command or invalid message shape"),
+        ),
+        (
+            r#"["CLOSED","s","m","p","q"]"#,
+            ParseError::Shape("unknown command or invalid message shape"),
+        ),
+        (
+            r#"["NEG-ERR","s","m",1,2]"#,
+            ParseError::Shape("unknown command or invalid message shape"),
+        ),
+        (
+            r#"["NOTICE","m","x"]"#,
+            ParseError::Shape("unknown command or invalid message shape"),
+        ),
+        (
+            r#"["AUTH","c","x"]"#,
+            ParseError::Shape("unknown command or invalid message shape"),
+        ),
+        (
+            r#"["COUNT","q",{"count":1,"approximate":"yes"}]"#,
+            ParseError::WrongType("a boolean"),
+        ),
+        (
+            r#"["NEG-MSG","s",""]"#,
+            ParseError::Shape("expected a non-empty hex-encoded Negentropy message"),
+        ),
         (r#"["EVENT","s",{}]"#, ParseError::MissingField("tags")),
     ] {
         assert_eq!(RelayMessage::parse(text), Err(expected), "{text}");

@@ -3,8 +3,8 @@ use nostrwire::client::{Connection, Received};
 use nostrwire::{ClientMessage, Filter, RelayMessage};
 use std::hash::{BuildHasher, RandomState};
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
-use std::time::SystemTime;
+use std::net::{Shutdown, TcpStream};
+use std::time::{Duration, SystemTime};
 
 // The seed must be secret and unpredictable. `RandomState` draws its keys
 // from the operating system on desktop platforms, which is enough for this
@@ -71,9 +71,11 @@ fn main() -> io::Result<()> {
                             socket.write_all(&req.to_frame(connection.encoder()))?;
                         }
                         RelayMessage::Eose { subscription, .. } if subscription == "notes" => {
-                            // Keep reading until the relay answers the Close.
-                            let close = connection.close(1000, "").expect("the connection is open");
-                            socket.write_all(&close)?;
+                            // Keep reading until the relay answers the Close. A
+                            // repeated EOSE finds the Close already sent.
+                            if let Ok(close) = connection.close(1000, "") {
+                                socket.write_all(&close)?;
+                            }
                         }
                         _ => {}
                     }
@@ -81,7 +83,7 @@ fn main() -> io::Result<()> {
                 Received::Invalid(error) => eprintln!("Invalid relay message: {error}"),
                 Received::Write(bytes) => socket.write_all(&bytes)?,
                 Received::WriteAndClose(bytes) => {
-                    socket.write_all(&bytes)?;
+                    finish(&mut socket, &bytes)?;
                     eprintln!("Closed.");
                     return Ok(());
                 }
@@ -91,11 +93,41 @@ fn main() -> io::Result<()> {
                     )));
                 }
                 Received::Failed { error, bytes } => {
-                    socket.write_all(&bytes)?;
+                    finish(&mut socket, &bytes)?;
                     return Err(io::Error::other(error));
                 }
                 _ => {}
             }
+        }
+    }
+}
+
+// Write the last bytes, then let the relay close the TCP connection first
+// (RFC 6455 section 7.1.1): shut down our write side and read until EOF, giving
+// up after a timeout.
+fn finish(socket: &mut TcpStream, bytes: &[u8]) -> io::Result<()> {
+    socket.write_all(bytes)?;
+    // Some platforms report NotConnected when the relay has already closed.
+    match socket.shutdown(Shutdown::Write) {
+        Err(e) if e.kind() == io::ErrorKind::NotConnected => return Ok(()),
+        result => result?,
+    }
+    socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+    let mut buffer = [0; 1024];
+    loop {
+        match socket.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Ok(());
+            }
+            Err(e) => return Err(e),
         }
     }
 }

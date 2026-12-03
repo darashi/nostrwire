@@ -1,6 +1,7 @@
 //! WebSocket transport types shared by [`crate::relay::Connection`] and
-//! [`crate::client::Connection`]: size [`Limits`], the outgoing frame
-//! [`Encoder`] and the [`ProtocolError`] that ends a connection.
+//! [`crate::client::Connection`]: size [`Limits`] and the [`ProtocolError`]
+//! that ends a connection. Each role has its own outgoing frame encoder,
+//! [`crate::relay::Encoder`] and [`crate::client::Encoder`].
 //!
 //! Both connections speak RFC 6455 with optional permessage-deflate
 //! (RFC 7692). They differ only in masking: a client masks every frame it
@@ -61,12 +62,14 @@ pub(crate) fn accept(key: &str) -> String {
 
 /// Size limits on incoming data. A relay rejects a request whose headers
 /// exceed `max_header_bytes` with 400, and a client fails the handshake when
-/// the relay's response headers exceed it. Either side fails with 1009 on a
+/// the relay's response headers, together with any interim 1xx responses
+/// before them, exceed it. Either side fails with 1009 on a
 /// message larger than `max_message_bytes`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Limits {
-    /// Bytes of the HTTP request or response line and headers. The default is 16 KiB.
+    /// Bytes of the HTTP request or response line and headers. For a client,
+    /// interim 1xx responses count too. The default is 16 KiB.
     pub max_header_bytes: usize,
     /// Bytes of one incoming message after reassembly and decompression. The
     /// default is 1 MiB.
@@ -190,23 +193,11 @@ fn next_mask(seed: &[u8; 32]) -> [u8; 4] {
     mask(seed, next_nonce())
 }
 
-/// Encodes outgoing frames for one connection. Get it from
-/// [`crate::relay::Connection::encoder`] or
-/// [`crate::client::Connection::encoder`], and pass it to
-/// [`crate::RelayMessage::to_frame`] or [`crate::ClientMessage::to_frame`].
-///
-/// A client encoder masks every frame with a fresh mask derived from the
-/// connection's secret seed. A relay encoder does not mask.
-///
-/// Each message is compressed on its own, without referring to earlier ones.
-/// Relay encoders are deterministic, so equal relay encoders produce equal
-/// frames, and a relay can encode a broadcast once per distinct encoder and
-/// write the same bytes to many connections. Client frames differ in their
-/// mask every time.
-///
-/// The encoder is `Copy`, so a writer thread can keep its own.
+// Encodes outgoing frames for one role. The public `relay::Encoder` and
+// `client::Encoder` wrap it, so a message cannot be framed for the wrong role.
+// Each message is compressed on its own, without referring to earlier ones.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Encoder {
+pub(crate) struct Encoder {
     // The client's secret seed for masks, or None for a relay.
     seed: Option<[u8; 32]>,
     // The LZ77 window for outgoing messages, or None for no compression.
@@ -248,14 +239,13 @@ impl Encoder {
         self.seed.is_some()
     }
 
-    /// Whether this encoder compresses messages.
-    pub fn compresses(&self) -> bool {
+    pub(crate) fn compresses(&self) -> bool {
         self.window_bits.is_some()
     }
 
-    /// Encode one text frame. Short messages, and messages that do not get
-    /// smaller, are sent uncompressed.
-    pub fn text(&self, text: &str) -> Vec<u8> {
+    // One text frame. Short messages, and messages that do not get smaller,
+    // are sent uncompressed.
+    pub(crate) fn text(&self, text: &str) -> Vec<u8> {
         const MIN_COMPRESSED_BYTES: usize = 32;
         if let Some(bits) = self.window_bits
             && text.len() >= MIN_COMPRESSED_BYTES
@@ -319,15 +309,21 @@ mod tests {
     }
 
     #[test]
-    fn client_masks_never_repeat_and_depend_on_the_seed() {
+    fn client_nonces_advance_per_frame_and_masks_depend_on_the_seed() {
         let encoder = Encoder::client([1; 32]);
         let copy = encoder;
-        let masks: Vec<_> = [encoder, copy, encoder]
+        let before = next_nonce();
+        let frames: Vec<_> = [encoder, copy, encoder]
             .iter()
-            .map(|e| e.text("x")[2..6].to_vec())
+            .map(|e| e.text("x"))
             .collect();
-        assert_ne!(masks[0], masks[1]);
-        assert_ne!(masks[1], masks[2]);
+        // Other tests may encode concurrently, so the nonce advanced at least once per frame.
+        assert!(next_nonce() > before + 3);
+        for frame in &frames {
+            assert_eq!(frame[1], 0x81);
+        }
+        assert_ne!(mask(&[1; 32], 0), mask(&[2; 32], 0));
+        assert_ne!(mask(&[1; 32], 0), mask(&[1; 32], 1));
         assert!(!format!("{encoder:?}").contains("1, 1"));
         assert_eq!(Encoder::relay().text("x"), Encoder::relay().text("x"));
     }

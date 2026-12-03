@@ -224,6 +224,12 @@ impl Filter {
         out
     }
 
+    /// Decode a NIP-01 JSON filter object, as found in a `REQ`. Unknown fields
+    /// return [`ParseError::UnknownFilterField`].
+    pub fn from_json(text: &str) -> Result<Self, ParseError> {
+        Self::from_value(&json::parse(text)?)
+    }
+
     pub(crate) fn write_json(&self, out: &mut String) {
         let mut first = true;
         let mut field = |out: &mut String, name: &str| {

@@ -4,7 +4,7 @@ nostrwire is a Sans-I/O library that converts between socket bytes and Nostr mes
 
 Both roles work the same way. Create one connection per socket. Pass bytes read from the socket as a slice (`&[u8]`) to `connection.receive(&mut input)`. The connection handles the HTTP upgrade and reassembles WebSocket frames into Nostr messages. Each call returns at most one result and advances `input` past the consumed bytes. Handle the result, then call again with the remaining slice until the method returns `None`. The connection keeps partial headers and frames between reads.
 
-To send, call `to_frame(encoder)` on a message to get a complete WebSocket text frame, where `encoder` comes from `connection.encoder()`. The encoder is `Copy`, so a writer thread can keep its own.
+To send, call `to_frame(encoder)` on a message to get a complete WebSocket text frame, where `encoder` comes from `connection.encoder()`. A relay connection returns a `relay::Encoder`, which `RelayMessage::to_frame` takes, and a client connection returns a `client::Encoder`, which `ClientMessage::to_frame` takes, so a message cannot be framed for the wrong side. The encoder is `Copy`, so a writer thread can keep its own.
 
 ## Relay
 
@@ -30,7 +30,7 @@ Call `to_frame(encoder)` on a `RelayMessage`. The encoder compresses the frame w
 
 ```rust
 use std::io::{self, Write};
-use nostrwire::{RelayMessage, websocket::Encoder};
+use nostrwire::{RelayMessage, relay::Encoder};
 
 fn send_eose(socket: &mut impl Write, encoder: Encoder, subscription: &str) -> io::Result<()> {
     socket.write_all(&RelayMessage::eose(subscription).to_frame(encoder))
@@ -80,10 +80,10 @@ The `seed` is 32 secret random bytes, fresh for each connection. A client must m
 | `Message(message)` | Handle the decoded `RelayMessage`. Call `Event::verify` on events from relays you do not trust. |
 | `Invalid(error)` | The relay sent a malformed or unknown message. The `ParseError` names the problem. The connection stays open. |
 | `Opened { headers }` | The relay accepted the upgrade. From now on, encode outgoing messages with `connection.encoder()`. |
-| `Refused { status, headers }` | The relay answered with another HTTP status, such as 404 or a redirect with a `location` header. Close the socket. |
+| `Refused { status, headers }` | The relay answered with a final HTTP status other than 101, such as 404 or a redirect with a `location` header. Close the socket. Interim 1xx responses before it, such as 103 Early Hints, are skipped. |
 | `Write(bytes)` | Write these bytes (a Pong), then continue. |
-| `WriteAndClose(bytes)` | Write these bytes (the echo of the relay's Close), then close the socket. The bytes are empty when the relay answers a Close you sent. |
-| `Failed { error, bytes }` | The relay broke the WebSocket protocol. Write `bytes`, then close the socket. The bytes are empty when you already sent a Close. For an invalid upgrade response, such as a wrong `Sec-WebSocket-Accept` or an extension the client did not offer, `bytes` is empty and `error.code` is 1002. |
+| `WriteAndClose(bytes)` | Write these bytes (the echo of the relay's Close). Then shut down the socket's write side, read until EOF or a timeout, and close the socket, so the relay closes the TCP connection first (RFC 6455 section 7.1.1). The bytes are empty when the relay answers a Close you sent. |
+| `Failed { error, bytes }` | The relay broke the WebSocket protocol. Write `bytes`, then close the socket as for `WriteAndClose`. The bytes are empty when you already sent a Close. For an invalid upgrade response, such as a wrong `Sec-WebSocket-Accept` or an extension the client did not offer, `bytes` is empty and `error.code` is 1002. |
 
 Frames that arrive in the same read as the upgrade response are kept and decoded.
 
@@ -105,13 +105,13 @@ assert_eq!(frame[1] & 0x80, 0x80); // masked
 assert!(connection.close(1000, "").is_err()); // not open yet
 ```
 
-To end a connection, write `connection.close(1000, "")?` and keep reading until `WriteAndClose` arrives. `connection.ping(payload)?` encodes a keepalive Ping.
+To end a connection, write `connection.close(1000, "")?` and keep reading until `WriteAndClose` arrives, then close the socket as that row describes. `close` returns an error if a Close was already sent. `connection.ping(payload)?` encodes a keepalive Ping.
 
 ### Configure the client
 
 | Setting | Default | Effect |
 | --- | --- | --- |
-| `with_limits` | 16 KiB of HTTP response headers, 1 MiB per incoming message | A longer response fails the upgrade, and larger messages close the connection with 1009. With compression, the message limit applies to the decompressed size. |
+| `with_limits` | 16 KiB of HTTP response headers, 1 MiB per incoming message | Longer response headers, counting any interim 1xx responses before them, fail the upgrade, and larger messages close the connection with 1009. With compression, the message limit applies to the decompressed size. |
 | `with_deflate` | Off | Offer permessage-deflate with `client_max_window_bits`. When the relay agrees, incoming messages are decompressed transparently and outgoing frames are compressed. |
 
 When the application performs the HTTP upgrade itself, use `client::Connection::upgraded(seed)`. Its `request()` is empty and it does not use compression.
@@ -122,7 +122,7 @@ When using a WebSocket implementation that handles text messages, use the JSON f
 
 ## Match events and IDs
 
-`Filter::matches(&event)` checks the NIP-01 conditions: IDs, authors, kinds, `since`, `until` and single-letter tags. It ignores `limit`, which applies to the initial query, and `search`, whose meaning NIP-50 leaves to the relay. A `REQ` matches an event when any of its filters does. `Filter::to_json` encodes a filter with tag conditions as `"#t":[...]`.
+`Filter::matches(&event)` checks the NIP-01 conditions: IDs, authors, kinds, `since`, `until` and single-letter tags. It ignores `limit`, which applies to the initial query, and `search`, whose meaning NIP-50 leaves to the relay. A `REQ` matches an event when any of its filters does. `Filter::to_json` encodes a filter with tag conditions as `"#t":[...]`, and `Filter::from_json` decodes one.
 
 `nostrwire::hex::encode` and `nostrwire::hex::decode::<32>` convert IDs, public keys and signatures to and from the lowercase hex that NIP-01 requires.
 
@@ -154,7 +154,7 @@ In another terminal, run the client against it.
 cargo run --offline --release --example client
 ```
 
-The client offers permessage-deflate, publishes a signed note, and prints each relay message as JSON as it arrives, starting with the `OK`. It then sends this request for the ten most recent notes, prints the stored events and `["EOSE","notes"]`, closes the connection with 1000 and waits for the relay's Close. Malformed relay messages are printed as errors without ending the connection. To connect to another relay, append `-- ws://<HOST>:<PORT>/`. The example does not support `wss://`. [Client source](examples/client.rs)
+The client offers permessage-deflate, publishes a signed note, and prints each relay message as JSON as it arrives, starting with the `OK`. It then sends this request for the ten most recent notes, prints the stored events and `["EOSE","notes"]`, closes the connection with 1000, waits for the relay's Close and then for the relay to close the TCP connection. Malformed relay messages are printed as errors without ending the connection. To connect to another relay, append `-- ws://<HOST>:<PORT>/`. The example does not support `wss://`. [Client source](examples/client.rs)
 
 ```json
 ["REQ","notes",{"kinds":[1],"limit":10}]
@@ -174,7 +174,7 @@ cargo test --offline
 
 The message tests use events signed by an independent implementation. The signature tests use the official test vectors. The WebSocket tests use the RFC 6455 handshake and masking examples, and the compression tests use the RFC 7692 examples and messages compressed by zlib. The client and relay are also tested against each other. All fixtures are included in the repository. [BIP-340 test vectors](https://github.com/bitcoin/bips/blob/master/bip-0340/test-vectors.csv)
 
-Run `cargo bench --offline --bench relay_paths` to measure event verification, JSON parsing, relay message encoding, WebSocket frame decoding, and compression. Each result is the median of five timed batches, in nanoseconds per operation. To compare revisions, use the same inputs, Rust toolchain, and build flags for both runs.
+Run `cargo bench --offline --bench relay_paths` to measure event verification, JSON parsing, relay message encoding, compression, and the relay receive path. The `relay/receive/*` results cover a whole `relay::Connection::receive` call: WebSocket frame decoding plus parsing the client message, which dominates for large payloads. Each result is the median of five timed batches, in nanoseconds per operation. To compare revisions, use the same inputs, Rust toolchain, and build flags for both runs.
 
 The protocol specifications are [NIP-01](https://github.com/nostr-protocol/nips/blob/master/01.md), [BIP-340](https://github.com/bitcoin/bips/blob/master/bip-0340.mediawiki), [RFC 6455](https://www.rfc-editor.org/rfc/rfc6455), [RFC 7692](https://www.rfc-editor.org/rfc/rfc7692), and [RFC 1951](https://www.rfc-editor.org/rfc/rfc1951).
 

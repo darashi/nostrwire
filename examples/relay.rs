@@ -2,8 +2,8 @@
 #[path = "relay/store.rs"]
 mod store;
 
+use nostrwire::relay::Encoder;
 use nostrwire::relay::{Connection, Received};
-use nostrwire::websocket::Encoder;
 use nostrwire::{ClientMessage, Event, Filter, RelayMessage};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};

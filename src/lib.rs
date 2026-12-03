@@ -6,8 +6,9 @@
 //! writes [`client::Connection::request`], passes bytes read from the relay
 //! socket to [`client::Connection::receive`] and handles each
 //! [`RelayMessage`]. Each side encodes outgoing messages with `to_frame` and
-//! its connection's [`websocket::Encoder`]. The application owns the socket
-//! and performs all I/O.
+//! its connection's encoder, a [`relay::Encoder`] or a [`client::Encoder`], so
+//! a message cannot be framed for the wrong role. The application owns the
+//! socket and performs all I/O.
 #![no_std]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

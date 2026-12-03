@@ -36,8 +36,8 @@ fn event_paths(name: &str, event: Event) {
     });
 }
 
-// The payload is padded JSON, so each result includes parsing a short
-// client message after the frame is decoded.
+// The payload is padded JSON, so each result includes decoding the frame and
+// parsing the client message, which dominates for large payloads.
 fn receive_frame(size: usize, chunk_size: usize) {
     let text = format!(r#"["CLOSE","s"]{}"#, " ".repeat(size - 13));
     let mut wire = Connection::upgraded().encoder().text(&text);
@@ -49,7 +49,7 @@ fn receive_frame(size: usize, chunk_size: usize) {
         *byte ^= mask[i % 4];
     }
     let mut connection = Connection::upgraded();
-    measure(&format!("ws/receive/{size}/chunk-{chunk_size}"), || {
+    measure(&format!("relay/receive/{size}/chunk-{chunk_size}"), || {
         let mut received = None;
         for mut chunk in black_box(&wire).chunks(chunk_size) {
             received = connection.receive(&mut chunk);
@@ -118,7 +118,7 @@ fn deflate_paths(event: &Event) {
     }
     wire.extend([0; 4]);
     wire.extend_from_slice(payload);
-    measure("deflate/receive/event", || {
+    measure("relay/receive/deflate-event", || {
         connection.receive(&mut black_box(wire.as_slice())).unwrap()
     });
 }

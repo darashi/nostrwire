@@ -27,7 +27,7 @@ use crate::prelude::*;
 use crate::websocket::http::{
     self, AuthorityError, Deflate, HeadError, PERMESSAGE_DEFLATE, has_token, window_bits,
 };
-use crate::websocket::{self, Encoder, Event, Limits, OPCODE_PING, ProtocolError, Session};
+use crate::websocket::{self, Event, Limits, OPCODE_PING, ProtocolError, Session};
 use crate::{ParseError, RelayMessage};
 use core::fmt;
 
@@ -60,8 +60,9 @@ pub enum Received {
         /// bytes that are not UTF-8, which HTTP allows, become U+FFFD.
         headers: Vec<(String, String)>,
     },
-    /// The relay answered the upgrade with another HTTP status, such as 404
-    /// or a redirect. Close the socket.
+    /// The relay answered the upgrade with a final HTTP status other than
+    /// 101, such as 404 or a redirect. Close the socket. Interim 1xx
+    /// responses before the final one are skipped.
     Refused {
         /// The HTTP status code.
         status: u16,
@@ -71,12 +72,15 @@ pub enum Received {
     },
     /// Write these bytes (a Pong) and continue.
     Write(Vec<u8>),
-    /// Write these bytes (the echo of the relay's Close) and close the
-    /// socket. The bytes are empty when the relay answered a Close sent with
-    /// [`Connection::close`].
+    /// Write these bytes (the echo of the relay's Close), then let the relay
+    /// close the TCP connection first, as RFC 6455 section 7.1.1 asks: shut
+    /// down the write side of the socket, read until EOF or a timeout, and
+    /// close it. The bytes are empty when the relay answered a Close sent
+    /// with [`Connection::close`].
     WriteAndClose(Vec<u8>),
     /// The relay violated the WebSocket protocol. Write `bytes`, a Close
-    /// frame carrying `error.code`, and close the socket. The bytes are empty
+    /// frame carrying `error.code`, and close the socket as for
+    /// [`Received::WriteAndClose`]. The bytes are empty
     /// when a Close was already sent with [`Connection::close`]. When the
     /// upgrade response itself is invalid, `bytes` is empty and the code is
     /// 1002.
@@ -87,6 +91,39 @@ pub enum Received {
         /// or for a failed upgrade.
         bytes: Vec<u8>,
     },
+}
+
+/// Encodes outgoing frames for one client-side connection. Get it from
+/// [`Connection::encoder`] and pass it to
+/// [`ClientMessage::to_frame`](crate::ClientMessage::to_frame).
+///
+/// It masks every frame with a new mask derived from the connection's secret
+/// seed, which is unpredictable without the seed. Each message is
+/// compressed on its own, without referring to earlier ones. The `Debug`
+/// output does not show the seed.
+///
+/// The encoder is `Copy`, so a writer thread can keep its own.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Encoder(websocket::Encoder);
+
+impl fmt::Debug for Encoder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl Encoder {
+    /// Whether this encoder compresses messages.
+    pub fn compresses(&self) -> bool {
+        self.0.compresses()
+    }
+
+    /// Encode arbitrary text as one masked text frame, for a message that
+    /// [`ClientMessage`](crate::ClientMessage) does not model. Short
+    /// messages, and messages that do not get smaller, are sent uncompressed.
+    pub fn text(&self, text: &str) -> Vec<u8> {
+        self.0.text(text)
+    }
 }
 
 struct Target {
@@ -145,7 +182,9 @@ fn parse_url(url: &str) -> Result<Target, InvalidUrl> {
 }
 
 enum State {
-    Handshake(Vec<u8>),
+    // The partial response head, and the bytes of the interim 1xx heads
+    // already skipped, which count toward `max_header_bytes`.
+    Handshake { buffer: Vec<u8>, interim: usize },
     Open(Session),
     Closed,
 }
@@ -172,7 +211,10 @@ impl Connection {
     /// bytes, used only for this connection.
     pub fn new(url: &str, seed: [u8; 32]) -> Result<Self, InvalidUrl> {
         Ok(Self {
-            state: State::Handshake(Vec::new()),
+            state: State::Handshake {
+                buffer: Vec::new(),
+                interim: 0,
+            },
             target: Some(parse_url(url)?),
             ..Self::upgraded(seed)
         })
@@ -182,12 +224,12 @@ impl Connection {
     /// compression. [`Connection::request`] is then empty.
     pub fn upgraded(seed: [u8; 32]) -> Self {
         Self {
-            state: State::Open(Session::new(Encoder::client(seed), None)),
+            state: State::Open(Session::new(websocket::Encoder::client(seed), None)),
             limits: Limits::default(),
             offer_deflate: false,
             seed,
             target: None,
-            encoder: Encoder::client(seed),
+            encoder: Encoder(websocket::Encoder::client(seed)),
         }
     }
 
@@ -247,30 +289,7 @@ impl Connection {
     /// Frames that follow the upgrade response in the same read are kept.
     pub fn receive(&mut self, input: &mut &[u8]) -> Option<Received> {
         match &mut self.state {
-            State::Handshake(buffer) => {
-                let head = http::read_head(buffer, input, self.limits.max_header_bytes)?;
-                self.state = State::Closed;
-                let response = match head {
-                    Ok(head) => response(&head, &self.key(), self.offer_deflate),
-                    Err(HeadError::TooLong) => Err(fail("response headers too long")),
-                    Err(HeadError::Malformed) => Err(fail("malformed HTTP response")),
-                };
-                Some(match response {
-                    Ok(Response::Opened(headers, deflate)) => {
-                        let inflate = deflate.as_ref().map(|d| d.inflate_keeps_window);
-                        if let Some(deflate) = deflate {
-                            self.encoder = self.encoder.compressing(deflate.window_bits);
-                        }
-                        self.state = State::Open(Session::new(self.encoder, inflate));
-                        Received::Opened { headers }
-                    }
-                    Ok(Response::Refused(status, headers)) => Received::Refused { status, headers },
-                    Err(error) => Received::Failed {
-                        error,
-                        bytes: Vec::new(),
-                    },
-                })
-            }
+            State::Handshake { .. } => self.handshake(input),
             State::Open(session) => {
                 let event = session.receive(input, self.limits.max_message_bytes)?;
                 if event.ends() {
@@ -293,6 +312,49 @@ impl Connection {
         }
     }
 
+    // Read response heads, skipping interim 1xx responses (RFC 9110 section
+    // 15.2), until the final one.
+    fn handshake(&mut self, input: &mut &[u8]) -> Option<Received> {
+        let key = self.key();
+        let State::Handshake { buffer, interim } = &mut self.state else {
+            unreachable!("called during the handshake");
+        };
+        loop {
+            let max = self.limits.max_header_bytes.saturating_sub(*interim);
+            let (response, len) = match http::read_head(buffer, input, max)? {
+                Ok(head) => (response(&head, &key, self.offer_deflate), head.len()),
+                Err(HeadError::TooLong) => (Err(fail("response headers too long")), 0),
+                Err(HeadError::Malformed) => (Err(fail("malformed HTTP response")), 0),
+            };
+            let received = match response {
+                Ok(Response::Interim) => {
+                    *interim += len;
+                    continue;
+                }
+                Ok(Response::Opened(headers, deflate)) => {
+                    let inflate = deflate.as_ref().map(|d| d.inflate_keeps_window);
+                    if let Some(deflate) = deflate {
+                        self.encoder = Encoder(self.encoder.0.compressing(deflate.window_bits));
+                    }
+                    self.state = State::Open(Session::new(self.encoder.0, inflate));
+                    Received::Opened { headers }
+                }
+                Ok(Response::Refused(status, headers)) => {
+                    self.state = State::Closed;
+                    Received::Refused { status, headers }
+                }
+                Err(error) => {
+                    self.state = State::Closed;
+                    Received::Failed {
+                        error,
+                        bytes: Vec::new(),
+                    }
+                }
+            };
+            return Some(received);
+        }
+    }
+
     /// The encoder for outgoing messages. It masks every frame and compresses
     /// when the relay agreed to permessage-deflate. Pass it to
     /// [`ClientMessage::to_frame`](crate::ClientMessage::to_frame). It is
@@ -305,14 +367,16 @@ impl Connection {
     /// Encode a Ping frame, for example to keep an idle connection alive. The
     /// payload is at most 125 bytes.
     pub fn ping(&self, payload: &[u8]) -> Result<Vec<u8>, ProtocolError> {
-        self.encoder.control(OPCODE_PING, payload)
+        self.encoder.0.control(OPCODE_PING, payload)
     }
 
-    /// Encode a Close frame to end the connection, such as 1000 with an
-    /// empty reason. Write it, then keep reading: the relay's reply arrives
-    /// as [`Received::WriteAndClose`] with no bytes. The connection must be
-    /// open, the code one an endpoint may send (1000–1003, 1007–1014 or
-    /// 3000–4999) and the reason at most 123 bytes.
+    /// Encode a Close frame to end the connection, such as 1000 with an empty
+    /// reason. Write it, then keep reading: the relay's reply arrives as
+    /// [`Received::WriteAndClose`] with no bytes. Encode no more messages
+    /// with the [`Encoder`] after this frame, because RFC 6455 section 5.5.1
+    /// forbids data frames after a Close. The connection must be open, the
+    /// code one an endpoint may send (1000–1003, 1007–1014 or 3000–4999) and
+    /// the reason at most 123 bytes.
     pub fn close(&mut self, code: u16, reason: &str) -> Result<Vec<u8>, ProtocolError> {
         match &mut self.state {
             State::Open(session) => session.close(code, reason),
@@ -328,6 +392,8 @@ fn fail(reason: &'static str) -> ProtocolError {
 enum Response {
     Opened(Vec<(String, String)>, Option<Deflate>),
     Refused(u16, Vec<(String, String)>),
+    // A 1xx response other than 101, which precedes the final one.
+    Interim,
 }
 
 fn response(head: &[u8], key: &str, offered_deflate: bool) -> Result<Response, ProtocolError> {
@@ -345,8 +411,10 @@ fn response(head: &[u8], key: &str, offered_deflate: bool) -> Result<Response, P
         .filter(|status| (100..=599).contains(status))
         .filter(|_| matches!(version, "HTTP/1.1" | "HTTP/1.0"))
         .ok_or_else(malformed)?;
-    if status != 101 {
-        return Ok(Response::Refused(status, headers));
+    match status {
+        101 => {}
+        100..=199 => return Ok(Response::Interim),
+        _ => return Ok(Response::Refused(status, headers)),
     }
     if version != "HTTP/1.1" {
         return Err(malformed());
@@ -370,23 +438,25 @@ fn response(head: &[u8], key: &str, offered_deflate: bool) -> Result<Response, P
     if values("sec-websocket-protocol").next().is_some() {
         return Err(fail("unexpected Sec-WebSocket-Protocol"));
     }
-    let extensions: Vec<_> = values("sec-websocket-extensions").collect();
-    let deflate = if extensions.is_empty() {
-        None
-    } else if offered_deflate {
-        Some(agreed(&extensions.join(",")).ok_or(fail("invalid Sec-WebSocket-Extensions"))?)
-    } else {
-        return Err(fail("unexpected Sec-WebSocket-Extensions"));
+    // RFC 9110 section 5.6.1.2: recipients ignore empty list elements.
+    let extensions: Vec<_> = values("sec-websocket-extensions")
+        .flat_map(|value| value.split(','))
+        .filter(|element| !element.trim_matches([' ', '\t']).is_empty())
+        .collect();
+    let deflate = match extensions[..] {
+        [] => None,
+        _ if !offered_deflate => return Err(fail("unexpected Sec-WebSocket-Extensions")),
+        [element] => Some(agreed(element).ok_or(fail("invalid Sec-WebSocket-Extensions"))?),
+        _ => return Err(fail("invalid Sec-WebSocket-Extensions")),
     };
     Ok(Response::Opened(headers, deflate))
 }
 
-// The relay's answer to our permessage-deflate offer: exactly one extension
+// The relay's answer to our permessage-deflate offer: one extension element
 // with valid parameters.
-fn agreed(extensions: &str) -> Option<Deflate> {
-    let mut elements = extensions.split(',');
-    let (name, params) = http::extension(elements.next()?)?;
-    if elements.next().is_some() || !name.eq_ignore_ascii_case(PERMESSAGE_DEFLATE) {
+fn agreed(element: &str) -> Option<Deflate> {
+    let (name, params) = http::extension(element)?;
+    if !name.eq_ignore_ascii_case(PERMESSAGE_DEFLATE) {
         return None;
     }
     let mut deflate = Deflate {
@@ -420,7 +490,7 @@ mod tests {
     #[test]
     fn decodes_the_rfc_6455_unmasked_hello_and_rejects_masked_frames() {
         let hello = [0x81, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f];
-        let mut session = Session::new(Encoder::client([0; 32]), None);
+        let mut session = Session::new(websocket::Encoder::client([0; 32]), None);
         assert!(matches!(
             session.receive(&mut &hello[..], 100),
             Some(Event::Text(text)) if text == "Hello"
@@ -446,7 +516,7 @@ mod tests {
             (include_str!("../tests/data/deflate-takeover.txt"), true),
             (include_str!("../tests/data/deflate-no-takeover.txt"), false),
         ] {
-            let mut session = Session::new(Encoder::client([0; 32]), Some(keep));
+            let mut session = Session::new(websocket::Encoder::client([0; 32]), Some(keep));
             for line in fixture.lines() {
                 let (compressed, plain) = line.split_once(' ').unwrap();
                 let compressed = unhex(compressed);

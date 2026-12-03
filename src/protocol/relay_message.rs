@@ -2,7 +2,7 @@ use super::{Event, negentropy_bytes, parse_hex, string, write_strings};
 use crate::crypto::{Hex, unhex_bytes, write_hex};
 use crate::json::{self, Value, quote};
 use crate::prelude::*;
-use crate::{ParseError, websocket};
+use crate::{ParseError, relay};
 use alloc::sync::Arc;
 use core::fmt::Write;
 
@@ -220,9 +220,15 @@ impl RelayMessage {
     }
 
     /// Encode this message as one WebSocket text frame with the connection's
-    /// encoder from [`crate::relay::Connection::encoder`], compressing it
-    /// when permessage-deflate was agreed.
-    pub fn to_frame(&self, encoder: websocket::Encoder) -> Vec<u8> {
+    /// encoder from [`relay::Connection::encoder`], compressing it when
+    /// permessage-deflate was agreed. Only a relay encoder is accepted,
+    /// because a client rejects masked frames:
+    ///
+    /// ```compile_fail
+    /// let encoder = nostrwire::client::Connection::upgraded([0; 32]).encoder();
+    /// nostrwire::RelayMessage::notice("hi").to_frame(encoder);
+    /// ```
+    pub fn to_frame(&self, encoder: relay::Encoder) -> Vec<u8> {
         encoder.text(&self.to_json())
     }
 
