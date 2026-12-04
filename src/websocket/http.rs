@@ -159,9 +159,12 @@ pub(crate) struct Deflate {
     /// its window: no `client_no_context_takeover` for a relay, no
     /// `server_no_context_takeover` for a client.
     pub(crate) inflate_keeps_window: bool,
+    /// Whether the peer lets us refer to earlier messages when sending: no
+    /// `server_no_context_takeover` for a relay, no
+    /// `client_no_context_takeover` for a client.
+    pub(crate) compress_keeps_window: bool,
     /// The LZ77 window for outgoing messages: `server_max_window_bits` for a
-    /// relay, `client_max_window_bits` for a client. Compression never refers
-    /// to earlier messages, so context takeover does not matter when sending.
+    /// relay, `client_max_window_bits` for a client.
     pub(crate) window_bits: u8,
 }
 

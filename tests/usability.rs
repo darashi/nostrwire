@@ -1,4 +1,5 @@
-use nostrwire::relay::{Connection, Received};
+use nostrwire::relay::{Connection, Encoder, Received};
+use nostrwire::websocket::Compression;
 use nostrwire::{
     ClientMessage, Event, Filter, ParseError, Rejection, RelayMessage, SubscriptionId, Tag, client,
     hex, websocket,
@@ -59,14 +60,16 @@ fn request(path: &str, extra: &str) -> String {
     )
 }
 
-fn open(mut connection: Connection, extra: &str) -> (Connection, String) {
-    let [Received::Opened { response, .. }] =
-        &feed(&mut connection, request("/", extra).as_bytes())[..]
+fn open(mut connection: Connection, extra: &str) -> (Connection, Encoder, String) {
+    let mut received = feed(&mut connection, request("/", extra).as_bytes());
+    let Some(Received::Opened {
+        response, encoder, ..
+    }) = received.pop()
     else {
         panic!("expected an upgrade")
     };
-    let response = String::from_utf8(response.clone()).unwrap();
-    (connection, response)
+    assert!(received.is_empty());
+    (connection, encoder, String::from_utf8(response).unwrap())
 }
 
 #[test]
@@ -261,7 +264,7 @@ fn paths_are_configurable_and_reported() {
 
 #[test]
 fn server_initiated_ping_and_close() {
-    let mut connection = Connection::upgraded();
+    let (mut connection, _) = Connection::upgraded();
     assert_eq!(connection.ping(b"k").unwrap(), [0x89, 1, b'k']);
     assert!(connection.ping(&[0; 126]).is_err());
     assert!(connection.close(1006, "").is_err());
@@ -300,17 +303,20 @@ fn deflate_is_negotiated_only_when_enabled_and_offered() {
         } else {
             format!("Sec-WebSocket-Extensions: {offer}\r\n")
         };
-        let (connection, response) = open(connection, &extra);
+        let (_, encoder, response) = open(connection, &extra);
         let agreed = response
             .lines()
             .find_map(|line| line.strip_prefix("Sec-WebSocket-Extensions: "))
             .map(str::to_owned);
-        assert_eq!(connection.encoder().compresses(), agreed.is_some());
+        assert_eq!(encoder.compresses(), agreed.is_some());
         agreed
     };
-    let deflate = || Connection::default().with_deflate();
+    let deflate = || Connection::default().with_compression(Compression::new(15));
     let offer = "permessage-deflate; client_max_window_bits";
-    assert_eq!(header(Connection::default(), offer), None);
+    assert_eq!(
+        header(Connection::default().without_compression(), offer),
+        None
+    );
     assert_eq!(header(deflate(), ""), None);
     assert_eq!(header(deflate(), "x-webkit-deflate-frame"), None);
     assert_eq!(
@@ -383,8 +389,8 @@ fn expected_text(plain: &str) -> String {
 
 #[test]
 fn messages_compressed_by_zlib_with_context_takeover() {
-    let (mut connection, _) = open(
-        Connection::default().with_deflate(),
+    let (mut connection, _, _) = open(
+        Connection::default().with_compression(Compression::new(15)),
         "Sec-WebSocket-Extensions: permessage-deflate\r\n",
     );
     for (i, (compressed, plain)) in fixture(include_str!("data/deflate-takeover.txt"))
@@ -411,8 +417,8 @@ fn messages_compressed_by_zlib_with_context_takeover() {
 
 #[test]
 fn messages_compressed_without_context_takeover_and_small_windows() {
-    let (mut connection, _) = open(
-        Connection::default().with_deflate(),
+    let (mut connection, _, _) = open(
+        Connection::default().with_compression(Compression::new(15)),
         "Sec-WebSocket-Extensions: permessage-deflate; client_no_context_takeover\r\n",
     );
     for (compressed, plain) in fixture(include_str!("data/deflate-no-takeover.txt")) {
@@ -435,7 +441,7 @@ fn compression_violations_close_the_connection() {
     let offer = "Sec-WebSocket-Extensions: permessage-deflate\r\n";
     let hello = [0xf2, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00];
     let code = |connection: Connection, extra: &str, wire: Vec<u8>| {
-        let (mut connection, _) = open(connection, extra);
+        let (mut connection, _, _) = open(connection, extra);
         match &feed(&mut connection, &wire)[..] {
             [Received::Failed { error, bytes }] => {
                 assert_eq!(bytes[2..], error.code.to_be_bytes());
@@ -444,10 +450,14 @@ fn compression_violations_close_the_connection() {
             other => panic!("{other:?}"),
         }
     };
-    let deflate = || Connection::default().with_deflate();
+    let deflate = || Connection::default().with_compression(Compression::new(15));
     // RSV1 without an agreement, on a continuation, or on a control frame.
     assert_eq!(
-        code(Connection::default(), offer, masked(0xc1, &hello)),
+        code(
+            Connection::default().without_compression(),
+            offer,
+            masked(0xc1, &hello)
+        ),
         1002
     );
     assert_eq!(code(deflate(), "", masked(0xc1, &hello)), 1002);
@@ -477,45 +487,63 @@ fn compression_violations_close_the_connection() {
 fn outgoing_frames_compress_when_agreed() {
     let message = RelayMessage::event(sid("feed"), event(0));
     let json = message.to_json();
-    let plain = message.to_frame(Connection::upgraded().encoder());
+    let plain = Connection::upgraded().1.frame(&message);
     let mut expected = vec![0x81, 126];
     expected.extend((json.len() as u16).to_be_bytes());
     expected.extend(json.as_bytes());
     assert_eq!(plain, expected);
 
-    let (connection, _) = open(
-        Connection::default().with_deflate(),
-        "Sec-WebSocket-Extensions: permessage-deflate; client_no_context_takeover\r\n",
+    // Without context takeover each message stands alone, and short
+    // messages are sent as they are.
+    let (_, mut encoder, _) = open(
+        Connection::default().with_compression(Compression::new(15)),
+        "Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover\r\n",
     );
-    let encoder = connection.encoder();
-    let frame = message.to_frame(encoder);
+    assert!(encoder.compresses() && !encoder.refers_back());
+    let frame = encoder.frame(&message);
     assert_eq!(frame[0], 0xc1);
     assert!(frame.len() < json.len());
-    // Short messages are sent as they are.
+    assert_eq!(encoder.frame(&message), frame);
     assert_eq!(
-        RelayMessage::eose(sid("s")).to_frame(encoder),
+        encoder.frame(&RelayMessage::eose(sid("s"))),
         b"\x81\x0c[\"EOSE\",\"s\"]"
     );
 
-    // A client that offered compression decodes the frame.
+    // With context takeover a repeated message refers back to the first, and
+    // a client that offered compression decodes every frame.
     let mut client = client::Connection::new("ws://relay.example/", [3; 32])
         .unwrap()
-        .with_deflate();
-    let mut relay = Connection::default().with_deflate();
-    let [Received::Opened { response, .. }] = &feed(&mut relay, &client.request())[..] else {
+        .with_compression(Compression::new(15));
+    let mut relay = Connection::default().with_compression(Compression::new(15));
+    let Some(Received::Opened {
+        response,
+        mut encoder,
+        ..
+    }) = feed(&mut relay, &client.request()).pop()
+    else {
         panic!("expected an upgrade");
     };
+    assert!(encoder.refers_back());
     assert!(matches!(
         client.receive(&mut response.as_slice()),
         Some(client::Received::Opened { .. })
     ));
-    let frame = message.to_frame(relay.encoder());
-    assert_eq!(frame[0], 0xc1);
-    assert_eq!(
-        client.receive(&mut frame.as_slice()),
-        Some(client::Received::Message {
-            text: message.to_json(),
-            message,
-        })
-    );
+    let first = encoder.frame(&message);
+    let again = encoder.frame(&message);
+    let short = encoder.frame(&RelayMessage::eose(sid("s")));
+    assert!(again.len() < first.len());
+    assert_eq!(short[0], 0xc1);
+    for (frame, message) in [
+        (first, message.clone()),
+        (again, message),
+        (short, RelayMessage::eose(sid("s"))),
+    ] {
+        assert_eq!(
+            client.receive(&mut frame.as_slice()),
+            Some(client::Received::Message {
+                text: message.to_json(),
+                message,
+            })
+        );
+    }
 }

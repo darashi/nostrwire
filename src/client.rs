@@ -1,5 +1,5 @@
 //! The client side: send the HTTP upgrade request to a relay, decode
-//! [`RelayMessage`]s and encode [`ClientMessage`](crate::ClientMessage)s.
+//! [`RelayMessage`]s and encode [`ClientMessage`]s.
 //!
 //! A client masks every frame it sends (RFC 6455 section 5.3), and masks must
 //! be unpredictable. The caller supplies a 32-byte secret `seed` per
@@ -27,8 +27,10 @@ use crate::prelude::*;
 use crate::websocket::http::{
     self, AuthorityError, Deflate, HeadError, PERMESSAGE_DEFLATE, has_token, window_bits,
 };
-use crate::websocket::{self, Event, Limits, OPCODE_PING, ProtocolError, Session};
-use crate::{ParseError, RelayMessage};
+use crate::websocket::{
+    self, Compression, Event, Framer, Limits, OPCODE_PING, ProtocolError, Session,
+};
+use crate::{ClientMessage, ParseError, RelayMessage};
 use core::fmt;
 
 /// Why [`Connection::new`] rejected a URL.
@@ -64,11 +66,13 @@ pub enum Received {
         text: String,
     },
     /// The relay accepted the upgrade. From now on, encode outgoing messages
-    /// with [`Connection::encoder`].
+    /// with `encoder`.
     Opened {
         /// Lowercase header names and their values in response order. Value
         /// bytes that are not UTF-8, which HTTP allows, become U+FFFD.
         headers: Vec<(String, String)>,
+        /// The encoder for every outgoing message on this connection.
+        encoder: Encoder,
     },
     /// The relay answered the upgrade with a final HTTP status other than
     /// 101, such as 404 or a redirect. Close the socket. Interim 1xx
@@ -103,17 +107,19 @@ pub enum Received {
     },
 }
 
-/// Encodes outgoing frames for one client-side connection. Get it from
-/// [`Connection::encoder`] and pass it to
-/// [`ClientMessage::to_frame`](crate::ClientMessage::to_frame).
+/// Encodes the outgoing messages of one client-side connection, compressing
+/// them when the relay agreed to permessage-deflate. It comes with
+/// [`Received::Opened`], or from [`Connection::upgraded`] when the host
+/// performed the upgrade.
 ///
 /// It masks every frame with a new mask derived from the connection's secret
-/// seed, which is unpredictable without the seed. Each message is
-/// compressed on its own, without referring to earlier ones. The `Debug`
-/// output does not show the seed.
-///
-/// The encoder is `Copy`, so a writer thread can keep its own.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// seed, which is unpredictable without the seed. The `Debug` output does not
+/// show the seed. With compression, each message refers to the ones before
+/// it, so every message must go through this one encoder and every frame it
+/// returns must be written, in the order it returned them. Ping, Pong and Close frames from
+/// the [`Connection`] may be written in between. A writer thread can own the
+/// encoder.
+#[derive(PartialEq, Eq)]
 pub struct Encoder(websocket::Encoder);
 
 impl fmt::Debug for Encoder {
@@ -123,18 +129,34 @@ impl fmt::Debug for Encoder {
 }
 
 impl Encoder {
+    /// Encode a message as one masked text frame. Only a [`ClientMessage`]
+    /// is accepted, because a relay rejects masked frames:
+    ///
+    /// ```compile_fail,E0308
+    /// let (_, mut encoder) = nostrwire::client::Connection::upgraded([0; 32]);
+    /// encoder.frame(&nostrwire::RelayMessage::notice("hi"));
+    /// ```
+    pub fn frame(&mut self, message: &ClientMessage) -> Vec<u8> {
+        self.0.text(&message.to_json())
+    }
+
+    /// Encode arbitrary text as one masked text frame, for a message that
+    /// [`ClientMessage`] does not model. The text is not checked, so it is up
+    /// to the caller to send a client-to-relay message.
+    pub fn text(&mut self, text: &str) -> Vec<u8> {
+        self.0.text(text)
+    }
+
     /// Whether this encoder compresses messages.
     pub fn compresses(&self) -> bool {
         self.0.compresses()
     }
 
-    /// Encode arbitrary text as one masked text frame, for a message that
-    /// [`ClientMessage`](crate::ClientMessage) does not model. The text is not
-    /// checked, so it is up to the caller to send a client-to-relay message.
-    /// Short messages, and messages that do not get smaller, are sent
-    /// uncompressed.
-    pub fn text(&self, text: &str) -> Vec<u8> {
-        self.0.text(text)
+    /// Whether compressed messages refer to earlier ones. False when the
+    /// relay asked for `client_no_context_takeover`; each message is then
+    /// compressed on its own.
+    pub fn refers_back(&self) -> bool {
+        self.0.refers_back()
     }
 }
 
@@ -204,15 +226,15 @@ enum State {
 /// Decodes socket input for one client-side connection to a relay. Create one
 /// per connection with a fresh secret seed, write [`Connection::request`],
 /// then pass the bytes read from the socket to [`Connection::receive`].
-/// Configure it before supplying any input. The caller owns the socket,
-/// performs all I/O and handles TLS for `wss://` URLs.
+/// It offers compression with the default [`Compression`]. Configure it
+/// before supplying any input. The caller owns the socket, performs all I/O
+/// and handles TLS for `wss://` URLs.
 pub struct Connection {
     state: State,
     limits: Limits,
-    offer_deflate: bool,
+    compression: Option<Compression>,
     seed: [u8; 32],
     target: Option<Target>,
-    encoder: Encoder,
 }
 
 impl Connection {
@@ -227,49 +249,65 @@ impl Connection {
                 buffer: Vec::new(),
                 interim: 0,
             },
+            limits: Limits::default(),
+            compression: Some(Compression::default()),
+            seed,
             target: Some(parse_url(url)?),
-            ..Self::upgraded(seed)
         })
     }
 
     /// The `Sec-WebSocket-Extensions` value that offers permessage-deflate,
     /// for a host that performs the HTTP upgrade itself and then calls
-    /// [`Connection::upgraded_with_deflate`].
+    /// [`Connection::upgraded_with_extensions`].
     pub const DEFLATE_OFFER: &str = "permessage-deflate; client_max_window_bits";
 
     /// Start framing after an HTTP upgrade handled by the host, without
     /// compression. [`Connection::request`] is then empty.
-    pub fn upgraded(seed: [u8; 32]) -> Self {
-        Self::open(seed, None)
+    pub fn upgraded(seed: [u8; 32]) -> (Self, Encoder) {
+        Self::open(seed, None, None)
     }
 
-    /// Start framing after an HTTP upgrade handled by the host whose request
-    /// offered [`Connection::DEFLATE_OFFER`]. `agreed` is the response's
-    /// `Sec-WebSocket-Extensions` values joined with commas, empty when there
-    /// are none, which leaves the connection uncompressed. An answer that
-    /// does not fit the offer returns the error to close the connection with.
+    /// Start framing after an HTTP upgrade handled by the host, compressing
+    /// with `compression` when the request offered
+    /// [`Connection::DEFLATE_OFFER`] and the relay agreed. `agreed` is the
+    /// response's `Sec-WebSocket-Extensions` values joined with commas,
+    /// empty when there are none, which leaves the connection uncompressed.
+    /// An answer that does not fit the offer returns the error to close the
+    /// connection with.
     ///
     /// ```
     /// use nostrwire::client::Connection;
+    /// use nostrwire::websocket::Compression;
     ///
-    /// let connection = Connection::upgraded_with_deflate([7; 32], "permessage-deflate").unwrap();
-    /// assert!(connection.encoder().compresses());
-    /// assert!(Connection::upgraded_with_deflate([7; 32], "x-other").is_err());
+    /// let compression = Compression::new(12);
+    /// let (_, encoder) =
+    ///     Connection::upgraded_with_extensions([7; 32], compression, "permessage-deflate").unwrap();
+    /// assert!(encoder.refers_back());
+    /// assert!(Connection::upgraded_with_extensions([7; 32], compression, "x-other").is_err());
     /// ```
-    pub fn upgraded_with_deflate(seed: [u8; 32], agreed: &str) -> Result<Self, ProtocolError> {
-        Ok(Self::open(seed, extensions(agreed.split(','), true)?))
+    pub fn upgraded_with_extensions(
+        seed: [u8; 32],
+        compression: Compression,
+        agreed: &str,
+    ) -> Result<(Self, Encoder), ProtocolError> {
+        let deflate = extensions(agreed.split(','), true)?;
+        Ok(Self::open(seed, deflate, Some(compression)))
     }
 
-    fn open(seed: [u8; 32], deflate: Option<Deflate>) -> Self {
-        let (encoder, session) = websocket::open(websocket::Encoder::client(seed), deflate);
-        Self {
+    fn open(
+        seed: [u8; 32],
+        deflate: Option<Deflate>,
+        compression: Option<Compression>,
+    ) -> (Self, Encoder) {
+        let (encoder, session) = websocket::open(Framer::client(seed), deflate, compression);
+        let connection = Self {
             state: State::Open(session),
             limits: Limits::default(),
-            offer_deflate: false,
+            compression,
             seed,
             target: None,
-            encoder: Encoder(encoder),
-        }
+        };
+        (connection, Encoder(encoder))
     }
 
     /// Replace the default limits.
@@ -277,13 +315,21 @@ impl Connection {
         Self { limits, ..self }
     }
 
-    /// Offer permessage-deflate (RFC 7692). When the relay agrees, incoming
-    /// messages are decompressed transparently and [`Connection::encoder`]
-    /// compresses outgoing text frames. `max_message_bytes` applies to the
+    /// Offer permessage-deflate (RFC 7692) and, when the relay agrees,
+    /// compress outgoing messages with context takeover. Incoming messages
+    /// are decompressed transparently, and `max_message_bytes` applies to the
     /// decompressed size.
-    pub fn with_deflate(self) -> Self {
+    pub fn with_compression(self, compression: Compression) -> Self {
         Self {
-            offer_deflate: true,
+            compression: Some(compression),
+            ..self
+        }
+    }
+
+    /// Offer no permessage-deflate, so no message is compressed.
+    pub fn without_compression(self) -> Self {
+        Self {
+            compression: None,
             ..self
         }
     }
@@ -303,7 +349,7 @@ impl Connection {
         let Some(target) = &self.target else {
             return Vec::new();
         };
-        let extensions = if self.offer_deflate {
+        let extensions = if self.compression.is_some() {
             format!("Sec-WebSocket-Extensions: {}\r\n", Self::DEFLATE_OFFER)
         } else {
             String::new()
@@ -361,7 +407,10 @@ impl Connection {
         loop {
             let max = self.limits.max_header_bytes.saturating_sub(*interim);
             let (response, len) = match http::read_head(buffer, input, max)? {
-                Ok(head) => (response(&head, &key, self.offer_deflate), head.len()),
+                Ok(head) => (
+                    response(&head, &key, self.compression.is_some()),
+                    head.len(),
+                ),
                 Err(HeadError::TooLong) => (Err(fail("response headers too long")), 0),
                 Err(HeadError::Malformed) => (Err(fail("malformed HTTP response")), 0),
             };
@@ -371,10 +420,13 @@ impl Connection {
                     continue;
                 }
                 Ok(Response::Opened(headers, deflate)) => {
-                    let (encoder, session) = websocket::open(self.encoder.0, deflate);
-                    self.encoder = Encoder(encoder);
+                    let (encoder, session) =
+                        websocket::open(Framer::client(self.seed), deflate, self.compression);
                     self.state = State::Open(session);
-                    Received::Opened { headers }
+                    Received::Opened {
+                        headers,
+                        encoder: Encoder(encoder),
+                    }
                 }
                 Ok(Response::Refused(status, headers)) => {
                     self.state = State::Closed;
@@ -392,19 +444,10 @@ impl Connection {
         }
     }
 
-    /// The encoder for outgoing messages. It masks every frame and compresses
-    /// when the relay agreed to permessage-deflate. Pass it to
-    /// [`ClientMessage::to_frame`](crate::ClientMessage::to_frame). It is
-    /// `Copy`, so a writer thread can keep its own after
-    /// [`Received::Opened`].
-    pub fn encoder(&self) -> Encoder {
-        self.encoder
-    }
-
     /// Encode a Ping frame, for example to keep an idle connection alive. The
     /// payload is at most 125 bytes.
     pub fn ping(&self, payload: &[u8]) -> Result<Vec<u8>, ProtocolError> {
-        self.encoder.0.control(OPCODE_PING, payload)
+        Framer::client(self.seed).control(OPCODE_PING, payload)
     }
 
     /// Encode a Close frame to end the connection, such as 1000 with an empty
@@ -509,13 +552,13 @@ fn agreed(element: &str) -> Option<Deflate> {
     }
     let mut deflate = Deflate {
         inflate_keeps_window: true,
+        compress_keeps_window: true,
         window_bits: 15,
     };
     for (param, value) in params {
         match (param.as_str(), value) {
             ("server_no_context_takeover", None) => deflate.inflate_keeps_window = false,
-            // Outgoing messages never refer to earlier ones.
-            ("client_no_context_takeover", None) => {}
+            ("client_no_context_takeover", None) => deflate.compress_keeps_window = false,
             // The inflater keeps a full 32 KiB window, enough for any size.
             ("server_max_window_bits", value) if window_bits(value).is_some() => {}
             ("client_max_window_bits", value) => deflate.window_bits = window_bits(value)?,
@@ -538,12 +581,12 @@ mod tests {
     #[test]
     fn decodes_the_rfc_6455_unmasked_hello_and_rejects_masked_frames() {
         let hello = [0x81, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f];
-        let mut session = Session::new(websocket::Encoder::client([0; 32]), None);
+        let mut session = Session::new(Framer::client([0; 32]), None);
         assert!(matches!(
             session.receive(&mut &hello[..], 100),
             Some(Event::Text(text)) if text == "Hello"
         ));
-        let mut connection = Connection::upgraded([0; 32]);
+        let (mut connection, _) = Connection::upgraded([0; 32]);
         assert_eq!(
             received(&mut connection, &hello),
             [Received::Invalid {
@@ -567,7 +610,7 @@ mod tests {
             (include_str!("../tests/data/deflate-takeover.txt"), true),
             (include_str!("../tests/data/deflate-no-takeover.txt"), false),
         ] {
-            let mut session = Session::new(websocket::Encoder::client([0; 32]), Some(keep));
+            let mut session = Session::new(Framer::client([0; 32]), Some(keep));
             for line in fixture.lines() {
                 let (compressed, plain) = line.split_once(' ').unwrap();
                 let compressed = unhex(compressed);

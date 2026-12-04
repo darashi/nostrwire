@@ -1,7 +1,8 @@
 //! WebSocket transport types shared by [`crate::relay::Connection`] and
-//! [`crate::client::Connection`]: size [`Limits`] and the [`ProtocolError`]
-//! that ends a connection. Each role has its own outgoing frame encoder,
-//! [`crate::relay::Encoder`] and [`crate::client::Encoder`].
+//! [`crate::client::Connection`]: size [`Limits`], the [`Compression`]
+//! setting and the [`ProtocolError`] that ends a connection. Each role has
+//! its own outgoing message encoder, [`crate::relay::Encoder`] and
+//! [`crate::client::Encoder`].
 //!
 //! Both connections speak RFC 6455 with optional permessage-deflate
 //! (RFC 7692). They differ only in masking: a client masks every frame it
@@ -193,70 +194,72 @@ fn next_mask(seed: &[u8; 32]) -> [u8; 4] {
     mask(seed, next_nonce())
 }
 
-// Encodes outgoing frames for one role. The public `relay::Encoder` and
-// `client::Encoder` wrap it, so `to_frame` cannot frame a message for the
-// wrong role.
-// Each message is compressed on its own, without referring to earlier ones.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Encoder {
-    // The client's secret seed for masks, or None for a relay.
-    seed: Option<[u8; 32]>,
-    // The LZ77 window for outgoing messages, or None for no compression.
-    window_bits: Option<u8>,
+/// permessage-deflate (RFC 7692) with context takeover: each message refers
+/// to earlier ones through a window of `2^window_bits` bytes, so a stream of
+/// similar messages, such as search results, gets much smaller frames. The
+/// window costs memory on every connection: about 9 KiB at 10 bits, 37 KiB
+/// at 12 and 295 KiB at 15. The default, used by both connections unless
+/// configured otherwise, has a 12-bit window. The peer must agree to
+/// compression in the handshake; otherwise nothing is compressed. When the
+/// peer asks for no context takeover, each message is compressed on its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Compression {
+    window_bits: u8,
 }
 
-impl fmt::Debug for Encoder {
+impl Default for Compression {
+    fn default() -> Self {
+        Self::new(12)
+    }
+}
+
+impl Compression {
+    /// Compression with a window of `2^window_bits` bytes. Values outside 8
+    /// to 15 are clamped.
+    pub const fn new(window_bits: u8) -> Self {
+        let window_bits = if window_bits < 8 {
+            8
+        } else if window_bits > 15 {
+            15
+        } else {
+            window_bits
+        };
+        Self { window_bits }
+    }
+
+    /// The base-2 logarithm of the window size, from 8 to 15.
+    pub const fn window_bits(self) -> u8 {
+        self.window_bits
+    }
+}
+
+// Writes uncompressed frames for one role: control frames, and every frame
+// before compression is agreed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Framer {
+    // The client's secret seed for masks, or None for a relay.
+    seed: Option<[u8; 32]>,
+}
+
+impl fmt::Debug for Framer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Encoder")
+        f.debug_struct("Framer")
             .field("masks", &self.seed.is_some())
-            .field("window_bits", &self.window_bits)
             .finish()
     }
 }
 
-impl Encoder {
+impl Framer {
     pub(crate) fn relay() -> Self {
-        Self {
-            seed: None,
-            window_bits: None,
-        }
+        Self { seed: None }
     }
 
     pub(crate) fn client(seed: [u8; 32]) -> Self {
-        Self {
-            seed: Some(seed),
-            window_bits: None,
-        }
-    }
-
-    pub(crate) fn compressing(self, window_bits: u8) -> Self {
-        Self {
-            window_bits: Some(window_bits),
-            ..self
-        }
+        Self { seed: Some(seed) }
     }
 
     pub(crate) fn masks(&self) -> bool {
         self.seed.is_some()
-    }
-
-    pub(crate) fn compresses(&self) -> bool {
-        self.window_bits.is_some()
-    }
-
-    // One text frame. Short messages, and messages that do not get smaller,
-    // are sent uncompressed.
-    pub(crate) fn text(&self, text: &str) -> Vec<u8> {
-        const MIN_COMPRESSED_BYTES: usize = 32;
-        if let Some(bits) = self.window_bits
-            && text.len() >= MIN_COMPRESSED_BYTES
-        {
-            let compressed = deflate::compress(text.as_bytes(), bits);
-            if compressed.len() < text.len() {
-                return self.frame(0x40 | OPCODE_TEXT, &compressed);
-            }
-        }
-        self.frame(OPCODE_TEXT, text.as_bytes())
     }
 
     /// Encode a Ping, Pong or Close frame, checking the payload.
@@ -281,15 +284,89 @@ impl Encoder {
     }
 }
 
+#[derive(PartialEq, Eq)]
+enum Deflater {
+    // Every message refers to the ones before it.
+    Context(Box<deflate::Context>),
+    // The peer forbade context takeover: each message stands alone.
+    EachMessage(u8),
+}
+
+// Encodes the text frames of one connection, in order. The public
+// `relay::Encoder` and `client::Encoder` wrap it, so a message cannot be
+// framed for the wrong role.
+#[derive(PartialEq, Eq)]
+pub(crate) struct Encoder {
+    framer: Framer,
+    deflater: Option<Deflater>,
+}
+
+impl fmt::Debug for Encoder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Encoder")
+            .field("masks", &self.framer.masks())
+            .field(
+                "compression",
+                &match self.deflater {
+                    None => "none",
+                    Some(Deflater::Context(_)) => "context takeover",
+                    Some(Deflater::EachMessage(_)) => "each message",
+                },
+            )
+            .finish()
+    }
+}
+
+impl Encoder {
+    pub(crate) fn compresses(&self) -> bool {
+        self.deflater.is_some()
+    }
+
+    pub(crate) fn refers_back(&self) -> bool {
+        matches!(self.deflater, Some(Deflater::Context(_)))
+    }
+
+    // One text frame. With context takeover every message is compressed,
+    // even when that does not make it smaller, because the peer adds only
+    // compressed messages to its window. Otherwise short messages, and
+    // messages that do not get smaller, are sent uncompressed.
+    pub(crate) fn text(&mut self, text: &str) -> Vec<u8> {
+        const MIN_COMPRESSED_BYTES: usize = 32;
+        match &mut self.deflater {
+            Some(Deflater::Context(context)) => self
+                .framer
+                .frame(0x40 | OPCODE_TEXT, &context.compress(text.as_bytes())),
+            Some(Deflater::EachMessage(bits)) if text.len() >= MIN_COMPRESSED_BYTES => {
+                let compressed = deflate::compress(text.as_bytes(), *bits);
+                if compressed.len() < text.len() {
+                    self.framer.frame(0x40 | OPCODE_TEXT, &compressed)
+                } else {
+                    self.framer.frame(OPCODE_TEXT, text.as_bytes())
+                }
+            }
+            _ => self.framer.frame(OPCODE_TEXT, text.as_bytes()),
+        }
+    }
+}
+
 /// The encoder and open-phase session for a connection whose handshake
-/// agreed to `deflate`, or to no compression.
-pub(crate) fn open(encoder: Encoder, deflate: Option<http::Deflate>) -> (Encoder, Session) {
+/// agreed to `deflate`, or to no compression. `compression` is this side's
+/// setting, present whenever `deflate` is.
+pub(crate) fn open(
+    framer: Framer,
+    deflate: Option<http::Deflate>,
+    compression: Option<Compression>,
+) -> (Encoder, Session) {
     let inflate = deflate.as_ref().map(|d| d.inflate_keeps_window);
-    let encoder = match deflate {
-        Some(deflate) => encoder.compressing(deflate.window_bits),
-        None => encoder,
-    };
-    (encoder, Session::new(encoder, inflate))
+    let deflater = deflate.zip(compression).map(|(d, c)| {
+        let bits = c.window_bits.min(d.window_bits).max(8);
+        if d.compress_keeps_window {
+            Deflater::Context(Box::new(deflate::Context::new(bits)))
+        } else {
+            Deflater::EachMessage(bits)
+        }
+    });
+    (Encoder { framer, deflater }, Session::new(framer, inflate))
 }
 
 #[cfg(test)]
@@ -322,12 +399,18 @@ mod tests {
 
     #[test]
     fn client_nonces_advance_per_frame_and_masks_depend_on_the_seed() {
-        let encoder = Encoder::client([1; 32]);
-        let copy = encoder;
+        let framer = Framer::client([1; 32]);
+        let copy = framer;
         let before = next_nonce();
-        let frames: Vec<_> = [encoder, copy, encoder]
+        let frames: Vec<_> = [framer, copy, framer]
             .iter()
-            .map(|e| e.text("x"))
+            .map(|&framer| {
+                Encoder {
+                    framer,
+                    deflater: None,
+                }
+                .text("x")
+            })
             .collect();
         // Other tests may encode concurrently, so the nonce advanced at least once per frame.
         assert!(next_nonce() > before + 3);
@@ -336,7 +419,11 @@ mod tests {
         }
         assert_ne!(mask(&[1; 32], 0), mask(&[2; 32], 0));
         assert_ne!(mask(&[1; 32], 0), mask(&[1; 32], 1));
-        assert!(!format!("{encoder:?}").contains("1, 1"));
-        assert_eq!(Encoder::relay().text("x"), Encoder::relay().text("x"));
+        assert!(!format!("{framer:?}").contains("1, 1"));
+        let mut relay = Encoder {
+            framer: Framer::relay(),
+            deflater: None,
+        };
+        assert_eq!(relay.text("x"), relay.text("x"));
     }
 }

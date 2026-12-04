@@ -5,10 +5,10 @@
 //! [`relay::Connection::receive`] and handles each [`ClientMessage`]. A client
 //! writes [`client::Connection::request`], passes bytes read from the relay
 //! socket to [`client::Connection::receive`] and handles each
-//! [`RelayMessage`]. Each side encodes outgoing messages with `to_frame` and
-//! its connection's encoder, a [`relay::Encoder`] or a [`client::Encoder`], so
-//! `to_frame` cannot frame a message for the wrong role. The application owns
-//! the socket and performs all I/O.
+//! [`RelayMessage`]. Each side encodes outgoing messages with the encoder it
+//! gets when the connection opens, a [`relay::Encoder`] or a
+//! [`client::Encoder`], so a message cannot be framed for the wrong role. The
+//! application owns the socket and performs all I/O.
 //!
 //! nostrwire does not handle private keys. It verifies and matches events using
 //! public data only. Build an [`UnsignedEvent`] and sign it with a signer of

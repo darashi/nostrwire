@@ -1,4 +1,5 @@
 use nostrwire::client::{self, InvalidUrl};
+use nostrwire::websocket::Compression;
 use nostrwire::{ClientMessage, Filter, ParseError, RelayMessage, SubscriptionId, relay};
 
 fn sid(id: &str) -> SubscriptionId {
@@ -31,18 +32,36 @@ fn upgrade_response(client: &client::Connection, relay: &mut relay::Connection) 
     }
 }
 
-fn open(
+// Both ends of an open connection, each with its encoder.
+struct Open {
     client: client::Connection,
+    to_relay: client::Encoder,
     relay: relay::Connection,
-) -> (client::Connection, relay::Connection) {
+    to_client: relay::Encoder,
+}
+
+fn open(client: client::Connection, relay: relay::Connection) -> Open {
     let (mut client, mut relay) = (client, relay.with_any_path());
-    let response = upgrade_response(&client, &mut relay);
-    let received = client_feed(&mut client, &response);
-    assert!(
-        matches!(&received[..], [client::Received::Opened { .. }]),
-        "{received:?}"
-    );
-    (client, relay)
+    let Some(relay::Received::Opened {
+        response,
+        encoder: to_client,
+        ..
+    }) = relay_feed(&mut relay, &client.request()).pop()
+    else {
+        panic!("expected an upgrade");
+    };
+    let Some(client::Received::Opened {
+        encoder: to_relay, ..
+    }) = client_feed(&mut client, &response).pop()
+    else {
+        panic!("expected the client to open");
+    };
+    Open {
+        client,
+        to_relay,
+        relay,
+        to_client,
+    }
 }
 
 #[test]
@@ -171,24 +190,28 @@ fn urls_become_the_request_target_host_and_address() {
 
 #[test]
 fn the_request_is_a_valid_upgrade_that_derives_its_key_from_the_seed() {
-    let plain = connect();
+    let plain = connect().without_compression();
     assert_eq!(plain.request(), plain.request());
     let request = String::from_utf8(plain.request()).unwrap();
     assert!(request.contains("\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"));
     assert!(request.contains("\r\nSec-WebSocket-Version: 13\r\n"));
     assert!(!request.contains("Extensions"));
     assert!(request.ends_with("\r\n\r\n"));
-    let other_seed = client::Connection::new(URL, [6; 32]).unwrap();
+    let other_seed = client::Connection::new(URL, [6; 32])
+        .unwrap()
+        .without_compression();
     assert_ne!(plain.request(), other_seed.request());
 
-    let deflate = String::from_utf8(connect().with_deflate().request()).unwrap();
+    let deflate =
+        String::from_utf8(connect().with_compression(Compression::new(15)).request()).unwrap();
     assert!(
         deflate.contains(
             "\r\nSec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n"
         )
     );
-    assert!(client::Connection::upgraded([0; 32]).request().is_empty());
-    assert!(client::Connection::upgraded([0; 32]).address().is_none());
+    let (upgraded, _) = client::Connection::upgraded([0; 32]);
+    assert!(upgraded.request().is_empty());
+    assert!(upgraded.address().is_none());
 
     let mut relay = relay::Connection::default().with_path("/nostr");
     let [relay::Received::Opened { path, headers, .. }] =
@@ -212,15 +235,23 @@ fn messages_flow_both_ways_with_and_without_compression() {
     for deflate in [false, true] {
         let (client, relay) = if deflate {
             (
-                connect().with_deflate(),
-                relay::Connection::default().with_deflate(),
+                connect().with_compression(Compression::new(15)),
+                relay::Connection::default().with_compression(Compression::new(15)),
             )
         } else {
-            (connect(), relay::Connection::default())
+            (
+                connect().without_compression(),
+                relay::Connection::default().without_compression(),
+            )
         };
-        let (mut client, mut relay) = open(client, relay);
-        assert_eq!(client.encoder().compresses(), deflate);
-        assert_eq!(relay.encoder().compresses(), deflate);
+        let Open {
+            mut client,
+            mut to_relay,
+            mut relay,
+            mut to_client,
+        } = open(client, relay);
+        assert_eq!(to_relay.compresses(), deflate);
+        assert_eq!(to_client.compresses(), deflate);
 
         let mut kinds = Filter::default();
         kinds.kinds = Some([1].into());
@@ -230,10 +261,7 @@ fn messages_flow_both_ways_with_and_without_compression() {
             ClientMessage::req(sid("notes"), kinds),
             ClientMessage::close(sid("notes")),
         ];
-        let wire: Vec<u8> = outgoing
-            .iter()
-            .flat_map(|m| m.to_frame(client.encoder()))
-            .collect();
+        let wire: Vec<u8> = outgoing.iter().flat_map(|m| to_relay.frame(m)).collect();
         if deflate {
             assert_eq!(wire[0], 0xc1, "a long EVENT is compressed");
         }
@@ -252,18 +280,17 @@ fn messages_flow_both_ways_with_and_without_compression() {
             RelayMessage::eose(sid("notes")),
             RelayMessage::notice("hello"),
         ];
-        let wire: Vec<u8> = replies
-            .iter()
-            .flat_map(|m| m.to_frame(relay.encoder()))
-            .collect();
         let expected: Vec<_> = replies
-            .into_iter()
+            .iter()
             .map(|message| client::Received::Message {
                 text: message.to_json(),
-                message,
+                message: message.clone(),
             })
             .collect();
-        for chunk in [1, 7, wire.len()] {
+        // Compressed frames refer to earlier ones, so each pass frames the
+        // replies anew.
+        for chunk in [1, 7, usize::MAX] {
+            let wire: Vec<u8> = replies.iter().flat_map(|m| to_client.frame(m)).collect();
             let received: Vec<_> = wire
                 .chunks(chunk)
                 .flat_map(|c| client_feed(&mut client, c))
@@ -271,7 +298,7 @@ fn messages_flow_both_ways_with_and_without_compression() {
             assert_eq!(received, expected, "chunk {chunk}");
         }
         // Unknown relay messages do not end the connection.
-        let unknown = relay.encoder().text(r#"["WHAT"]"#);
+        let unknown = to_client.text(r#"["WHAT"]"#);
         assert!(matches!(
             &client_feed(&mut client, &unknown)[..],
             [client::Received::Invalid {
@@ -280,10 +307,7 @@ fn messages_flow_both_ways_with_and_without_compression() {
             }] if text == r#"["WHAT"]"#
         ));
         assert_eq!(
-            client_feed(
-                &mut client,
-                &RelayMessage::eose(sid("x")).to_frame(relay.encoder())
-            ),
+            client_feed(&mut client, &to_client.frame(&RelayMessage::eose(sid("x")))),
             [client::Received::Message {
                 message: RelayMessage::eose(sid("x")),
                 text: r#"["EOSE","x"]"#.into(),
@@ -294,7 +318,11 @@ fn messages_flow_both_ways_with_and_without_compression() {
 
 #[test]
 fn ping_pong_in_both_directions() {
-    let (mut client, mut relay) = open(connect(), relay::Connection::default());
+    let Open {
+        mut client,
+        mut relay,
+        ..
+    } = open(connect(), relay::Connection::default());
     // The relay answers the client's masked Ping with an unmasked Pong.
     let [relay::Received::Write(pong)] = &relay_feed(&mut relay, &client.ping(b"c").unwrap())[..]
     else {
@@ -315,7 +343,11 @@ fn ping_pong_in_both_directions() {
 #[test]
 fn either_side_can_close() {
     // The client closes and the relay echoes.
-    let (mut client, mut relay) = open(connect(), relay::Connection::default());
+    let Open {
+        mut client,
+        mut relay,
+        ..
+    } = open(connect(), relay::Connection::default());
     let close = client.close(1000, "bye").unwrap();
     assert_eq!(close[..2], [0x88, 0x85]);
     assert!(client.close(1000, "").is_err());
@@ -330,7 +362,11 @@ fn either_side_can_close() {
     assert!(client_feed(&mut client, echo).is_empty());
 
     // The relay closes and the client echoes with a mask.
-    let (mut client, mut relay) = open(connect(), relay::Connection::default());
+    let Open {
+        mut client,
+        mut relay,
+        ..
+    } = open(connect(), relay::Connection::default());
     let close = relay.close(1001, "").unwrap();
     let [client::Received::WriteAndClose(echo)] = &client_feed(&mut client, &close)[..] else {
         panic!("expected an echo");
@@ -347,7 +383,7 @@ fn either_side_can_close() {
 #[test]
 fn a_violation_after_our_own_close_sends_no_second_close() {
     // The relay violates the protocol by masking after the client's Close.
-    let (mut client, _relay) = open(connect(), relay::Connection::default());
+    let Open { mut client, .. } = open(connect(), relay::Connection::default());
     client.close(1000, "").unwrap();
     let masked = [0x81, 0x81, 1, 2, 3, 4, b'x' ^ 1];
     assert!(matches!(
@@ -356,7 +392,7 @@ fn a_violation_after_our_own_close_sends_no_second_close() {
     ));
 
     // The client violates the protocol by not masking after the relay's Close.
-    let (_client, mut relay) = open(connect(), relay::Connection::default());
+    let Open { mut relay, .. } = open(connect(), relay::Connection::default());
     relay.close(1000, "").unwrap();
     assert!(matches!(
         &relay_feed(&mut relay, b"\x81\x01x")[..],
@@ -368,12 +404,12 @@ fn a_violation_after_our_own_close_sends_no_second_close() {
 fn frames_after_the_upgrade_response_in_the_same_read_are_kept() {
     let base = connect();
     let response = upgrade_response(&base, &mut relay::Connection::default().with_any_path());
-    let encoder = relay::Connection::upgraded().encoder();
+    let (_, mut encoder) = relay::Connection::upgraded();
     let data = [
         response,
-        RelayMessage::auth("challenge").to_frame(encoder),
+        encoder.frame(&RelayMessage::auth("challenge")),
         vec![0x89, 0],
-        RelayMessage::eose(sid("s")).to_frame(encoder),
+        encoder.frame(&RelayMessage::eose(sid("s"))),
     ]
     .concat();
     for split in 0..=data.len() {
@@ -404,7 +440,7 @@ fn frames_after_the_upgrade_response_in_the_same_read_are_kept() {
 
 #[test]
 fn the_relay_must_not_mask_and_must_follow_the_frame_rules() {
-    let mut client = client::Connection::upgraded([0; 32]);
+    let (mut client, _) = client::Connection::upgraded([0; 32]);
     let masked = [
         0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58,
     ];
@@ -427,7 +463,7 @@ fn the_relay_must_not_mask_and_must_follow_the_frame_rules() {
         (vec![0x80, 0], 1002),
         (vec![0xc1, 1, 0], 1002),
     ] {
-        let mut client = client::Connection::upgraded([0; 32]);
+        let (mut client, _) = client::Connection::upgraded([0; 32]);
         assert!(
             matches!(&client_feed(&mut client, &wire)[..], [client::Received::Failed { error, .. }] if error.code == code),
             "{wire:?}"
@@ -450,8 +486,13 @@ fn relay_messages_compressed_by_zlib_arrive_through_the_client() {
             "; server_no_context_takeover",
         ),
     ] {
-        let mut client = connect().with_deflate();
-        let accepted = upgrade_response(&client, &mut relay::Connection::default().with_any_path());
+        let mut client = connect().with_compression(Compression::new(15));
+        let accepted = upgrade_response(
+            &client,
+            &mut relay::Connection::default()
+                .with_any_path()
+                .without_compression(),
+        );
         let accepted = String::from_utf8(accepted).unwrap().replace(
             "\r\n\r\n",
             &format!("\r\nSec-WebSocket-Extensions: permessage-deflate{response}\r\n\r\n"),
@@ -486,7 +527,12 @@ fn relay_messages_compressed_by_zlib_arrive_through_the_client() {
 fn invalid_upgrade_responses_fail_with_1002() {
     let failure = |client: client::Connection, edit: &dyn Fn(String) -> String| {
         let mut client = client;
-        let response = upgrade_response(&client, &mut relay::Connection::default().with_any_path());
+        let response = upgrade_response(
+            &client,
+            &mut relay::Connection::default()
+                .with_any_path()
+                .without_compression(),
+        );
         let response = edit(String::from_utf8(response).unwrap());
         match &client_feed(&mut client, response.as_bytes())[..] {
             [client::Received::Opened { .. }] => None,
@@ -507,7 +553,7 @@ fn invalid_upgrade_responses_fail_with_1002() {
             )
         }
     };
-    let deflate = || connect().with_deflate();
+    let deflate = || connect().with_compression(Compression::new(15));
     assert_eq!(failure(connect(), &|r| r), None);
     for (client, edit, reason) in [
         (
@@ -569,7 +615,7 @@ fn invalid_upgrade_responses_fail_with_1002() {
             "malformed HTTP response",
         ),
         (
-            connect(),
+            connect().without_compression(),
             Box::new(extension("permessage-deflate")),
             "unexpected Sec-WebSocket-Extensions",
         ),
@@ -701,7 +747,9 @@ fn other_http_statuses_are_refusals() {
 
 #[test]
 fn interim_responses_before_the_upgrade_are_skipped() {
-    let frame = RelayMessage::notice("hi").to_frame(relay::Connection::upgraded().encoder());
+    let frame = relay::Connection::upgraded()
+        .1
+        .frame(&RelayMessage::notice("hi"));
     let mut relay = relay::Connection::default().with_any_path();
     let response = upgrade_response(&connect(), &mut relay);
     let interim =
@@ -715,7 +763,7 @@ fn interim_responses_before_the_upgrade_are_skipped() {
             matches!(
                 &received[..],
                 [
-                    client::Received::Opened { headers },
+                    client::Received::Opened { headers, .. },
                     client::Received::Message { message: RelayMessage::Notice(text), .. },
                 ] if text == "hi" && !headers.iter().any(|(name, _)| name == "link")
             ),
@@ -793,7 +841,8 @@ fn header_values_may_contain_obs_text_in_both_roles() {
     // The client accepts a 101 and a 404 with such a header.
     let mut client = connect();
     let response = with_header(response, b"Server: caf\xe9");
-    let [client::Received::Opened { headers }] = &client_feed(&mut client, &response)[..] else {
+    let [client::Received::Opened { headers, .. }] = &client_feed(&mut client, &response)[..]
+    else {
         panic!("expected an upgrade");
     };
     assert!(headers.contains(&server));
@@ -824,43 +873,49 @@ fn the_relay_ignores_empty_extension_offer_elements() {
         "Sec-WebSocket-Extensions: , permessage-deflate,\r\n",
         "Sec-WebSocket-Extensions:\r\nSec-WebSocket-Extensions: permessage-deflate\r\n",
     ] {
-        let client = connect().with_deflate();
+        let client = connect().with_compression(Compression::new(15));
         let request = String::from_utf8(client.request()).unwrap().replace(
             "Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n",
             offer,
         );
-        let mut relay = relay::Connection::default().with_any_path().with_deflate();
-        let [relay::Received::Opened { response, .. }] =
-            &relay_feed(&mut relay, request.as_bytes())[..]
+        let mut relay = relay::Connection::default()
+            .with_any_path()
+            .with_compression(Compression::new(15));
+        let Some(relay::Received::Opened {
+            response, encoder, ..
+        }) = relay_feed(&mut relay, request.as_bytes()).pop()
         else {
             panic!("expected an upgrade");
         };
         assert!(
-            String::from_utf8_lossy(response).contains("permessage-deflate"),
+            String::from_utf8_lossy(&response).contains("permessage-deflate"),
             "{offer}"
         );
-        assert!(relay.encoder().compresses());
+        assert!(encoder.refers_back());
     }
 }
 
 #[test]
 fn hosts_that_upgrade_themselves_still_agree_on_compression() {
+    let compression = Compression::new(15);
     // The relay host reads the offer from the request, the client host reads
     // the answer from the response, and both connections compress.
     for offer in [
         client::Connection::DEFLATE_OFFER,
         "x-unknown, permessage-deflate; client_no_context_takeover; server_max_window_bits=10",
     ] {
-        let (mut relay, agreed) = relay::Connection::upgraded_with_deflate(offer);
+        let (mut relay, mut to_client, agreed) =
+            relay::Connection::upgraded_with_extensions(offer, compression);
         let agreed = agreed.expect("an acceptable offer");
-        let mut client = client::Connection::upgraded_with_deflate([5; 32], &agreed).unwrap();
-        assert!(relay.encoder().compresses() && client.encoder().compresses());
+        let (mut client, mut to_relay) =
+            client::Connection::upgraded_with_extensions([5; 32], compression, &agreed).unwrap();
+        assert!(to_client.compresses() && to_relay.compresses());
 
         // The same offer through the built-in handshake gets the same answer.
         let request = format!(
             "GET / HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Extensions: {offer}\r\n\r\n"
         );
-        let mut handshaking = relay::Connection::default().with_deflate();
+        let mut handshaking = relay::Connection::default().with_compression(compression);
         let [relay::Received::Opened { response, .. }] =
             &relay_feed(&mut handshaking, request.as_bytes())[..]
         else {
@@ -870,7 +925,7 @@ fn hosts_that_upgrade_themselves_still_agree_on_compression() {
         assert!(response.contains(&format!("\r\nSec-WebSocket-Extensions: {agreed}\r\n")));
 
         let notice = RelayMessage::notice("x".repeat(300));
-        let frame = notice.to_frame(relay.encoder());
+        let frame = to_client.frame(&notice);
         assert_eq!(frame[0], 0xc1, "compressed");
         assert!(frame.len() < 100);
         assert_eq!(
@@ -881,7 +936,7 @@ fn hosts_that_upgrade_themselves_still_agree_on_compression() {
             }]
         );
         let req = ClientMessage::req(sid("s"), Filter::default());
-        let frame = req.to_frame(client.encoder());
+        let frame = to_relay.frame(&req);
         assert_eq!(
             relay_feed(&mut relay, &frame),
             [relay::Received::Message {
@@ -896,18 +951,177 @@ fn hosts_that_upgrade_themselves_still_agree_on_compression() {
         "x-unknown",
         "permessage-deflate; server_max_window_bits=7",
     ] {
-        let (relay, agreed) = relay::Connection::upgraded_with_deflate(offer);
+        let (_, encoder, agreed) = relay::Connection::upgraded_with_extensions(offer, compression);
         assert_eq!(agreed, None, "{offer}");
-        assert!(!relay.encoder().compresses());
+        assert!(!encoder.compresses());
     }
-    let plain = client::Connection::upgraded_with_deflate([5; 32], " , ").unwrap();
-    assert!(!plain.encoder().compresses());
+    let (_, plain) =
+        client::Connection::upgraded_with_extensions([5; 32], compression, " , ").unwrap();
+    assert!(!plain.compresses());
     for answer in [
         "x-unknown",
         "permessage-deflate, permessage-deflate",
         "permessage-deflate; client_max_window_bits=16",
     ] {
-        let error = client::Connection::upgraded_with_deflate([5; 32], answer).err();
+        let error =
+            client::Connection::upgraded_with_extensions([5; 32], compression, answer).err();
         assert_eq!(error.map(|e| e.code), Some(1002), "{answer}");
     }
+}
+
+// A stream of similar relay messages, as search results are.
+fn results(count: usize) -> Vec<RelayMessage> {
+    (0..count)
+        .map(|i| {
+            RelayMessage::notice(format!(
+                "result {i}: the same words about nostr relays and search"
+            ))
+        })
+        .collect()
+}
+
+#[test]
+fn compressed_messages_refer_back_in_both_directions() {
+    let Open {
+        mut client,
+        mut to_relay,
+        mut relay,
+        mut to_client,
+    } = open(connect(), relay::Connection::default());
+    // Both sides compress by default, with a 12-bit window.
+    assert_eq!(Compression::default().window_bits(), 12);
+    assert!(to_client.refers_back() && to_relay.refers_back());
+    let mut wire = Vec::new();
+    for (i, message) in results(40).iter().enumerate() {
+        wire.extend(to_client.frame(message));
+        // Control frames may come in between.
+        if i % 7 == 0 {
+            wire.extend(relay.ping(b"p").unwrap());
+        }
+    }
+    let received = client_feed(&mut client, &wire);
+    let (messages, pongs): (Vec<_>, Vec<_>) = received
+        .iter()
+        .partition(|r| matches!(r, client::Received::Message { .. }));
+    assert_eq!(messages.len(), 40);
+    assert!(
+        pongs
+            .iter()
+            .all(|r| matches!(r, client::Received::Write(_)))
+    );
+
+    let req = ClientMessage::req(sid("s"), Filter::default());
+    let frames: Vec<u8> = (0..20).flat_map(|_| to_relay.frame(&req)).collect();
+    let received = relay_feed(&mut relay, &frames);
+    assert_eq!(received.len(), 20);
+    assert!(
+        received
+            .iter()
+            .all(|r| matches!(r, relay::Received::Message { message, .. } if *message == req))
+    );
+
+    // Compression needs both sides.
+    for (client, relay) in [
+        (
+            connect(),
+            relay::Connection::default().without_compression(),
+        ),
+        (
+            connect().without_compression(),
+            relay::Connection::default(),
+        ),
+    ] {
+        let Open {
+            to_relay,
+            to_client,
+            ..
+        } = open(client, relay);
+        assert!(!to_relay.compresses() && !to_client.compresses());
+    }
+}
+
+#[test]
+fn each_message_is_compressed_alone_when_the_peer_forbids_takeover() {
+    let compression = Compression::new(99);
+    assert_eq!(compression.window_bits(), 15);
+    assert_eq!(Compression::new(0).window_bits(), 8);
+    // The client asks the relay not to refer back.
+    let offer = "permessage-deflate; server_no_context_takeover";
+    let (_, mut encoder, agreed) = relay::Connection::upgraded_with_extensions(offer, compression);
+    assert!(encoder.compresses() && !encoder.refers_back());
+    let (mut client, _) =
+        client::Connection::upgraded_with_extensions([5; 32], compression, &agreed.unwrap())
+            .unwrap();
+    // Each message is compressed on its own, and only when that makes it
+    // smaller.
+    let message = &RelayMessage::notice("x".repeat(300));
+    let frame = encoder.frame(message);
+    assert_eq!(frame[0], 0xc1);
+    assert_eq!(encoder.frame(message), frame);
+    assert_eq!(encoder.text("[]"), b"\x81\x02[]");
+    assert_eq!(
+        client_feed(&mut client, &frame),
+        [client::Received::Message {
+            text: message.to_json(),
+            message: message.clone()
+        }]
+    );
+    // The relay asks the client not to refer back.
+    let (_, encoder) = client::Connection::upgraded_with_extensions(
+        [5; 32],
+        compression,
+        "permessage-deflate; client_no_context_takeover",
+    )
+    .unwrap();
+    assert!(encoder.compresses() && !encoder.refers_back());
+    // With takeover even short messages are compressed, because only
+    // compressed messages enter the peer's window.
+    let (_, mut encoder, _) =
+        relay::Connection::upgraded_with_extensions(client::Connection::DEFLATE_OFFER, compression);
+    assert_eq!(encoder.text("[]")[0], 0xc1);
+    // Without compression nothing is offered.
+    assert!(
+        !String::from_utf8(connect().without_compression().request())
+            .unwrap()
+            .contains("Extensions")
+    );
+}
+
+#[test]
+fn frames_are_smaller_for_a_stream_of_similar_messages() {
+    let alone = "permessage-deflate; server_no_context_takeover";
+    let (_, mut encoder, _) =
+        relay::Connection::upgraded_with_extensions(alone, Compression::new(15));
+    let alone: usize = results(200).iter().map(|m| encoder.frame(m).len()).sum();
+    let offer = client::Connection::DEFLATE_OFFER;
+    let mut sizes = Vec::new();
+    for window_bits in [8, 10, 15] {
+        let compression = Compression::new(window_bits);
+        let (_, mut encoder, agreed) =
+            relay::Connection::upgraded_with_extensions(offer, compression);
+        let (mut plain, _) = client::Connection::upgraded([5; 32]);
+        let (mut client, _) =
+            client::Connection::upgraded_with_extensions([5; 32], compression, &agreed.unwrap())
+                .unwrap();
+        let mut total = 0;
+        for message in results(200) {
+            let frame = encoder.frame(&message);
+            total += frame.len();
+            assert_eq!(
+                client_feed(&mut client, &frame),
+                [client::Received::Message {
+                    text: message.to_json(),
+                    message
+                }]
+            );
+        }
+        // A client that never agreed cannot read compressed frames.
+        assert!(
+            matches!(&client_feed(&mut plain, &encoder.frame(&results(1)[0]))[..],
+            [client::Received::Failed { error, .. }] if error.code == 1002)
+        );
+        sizes.push(total);
+    }
+    assert!(sizes[0] < alone * 3 / 4, "{sizes:?} vs {alone}");
+    assert!(sizes[2] < sizes[0], "{sizes:?}");
 }

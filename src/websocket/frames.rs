@@ -1,5 +1,5 @@
 use super::{
-    Encoder, OPCODE_CLOSE, OPCODE_PING, OPCODE_PONG, OPCODE_TEXT, ProtocolError, unmask,
+    Framer, OPCODE_CLOSE, OPCODE_PING, OPCODE_PONG, OPCODE_TEXT, ProtocolError, unmask,
     validate_close,
 };
 use crate::deflate::{InflateError, Inflater};
@@ -179,10 +179,10 @@ impl Event {
 }
 
 /// The open phase of a connection: frames in, control replies out with this
-/// role's encoder.
+/// role's framer.
 pub(crate) struct Session {
     frames: Frames,
-    encoder: Encoder,
+    framer: Framer,
     close_sent: bool,
 }
 
@@ -190,16 +190,16 @@ impl Session {
     /// A session whose peer must mask exactly when this side does not.
     /// `inflate` is present when permessage-deflate was agreed, and true when
     /// later incoming messages may refer to earlier ones.
-    pub(crate) fn new(encoder: Encoder, inflate: Option<bool>) -> Self {
+    pub(crate) fn new(framer: Framer, inflate: Option<bool>) -> Self {
         Self {
             frames: Frames {
-                masked: !encoder.masks(),
+                masked: !framer.masks(),
                 header: Vec::new(),
                 payload: Vec::new(),
                 fragmented: None,
                 inflater: inflate.map(Inflater::new),
             },
-            encoder,
+            framer,
             close_sent: false,
         }
     }
@@ -210,14 +210,14 @@ impl Session {
                 Ok(None) => return None,
                 Ok(Some(Message::Text(text))) => Event::Text(text),
                 Ok(Some(Message::Ping(payload))) => Event::Write(
-                    self.encoder
+                    self.framer
                         .control(OPCODE_PONG, &payload)
                         .expect("validated Ping payload"),
                 ),
                 Ok(Some(Message::Pong)) => continue,
                 Ok(Some(Message::Close(_))) if self.close_sent => Event::WriteAndClose(Vec::new()),
                 Ok(Some(Message::Close(payload))) => Event::WriteAndClose(
-                    self.encoder
+                    self.framer
                         .control(OPCODE_CLOSE, &payload)
                         .expect("validated Close payload"),
                 ),
@@ -225,7 +225,7 @@ impl Session {
                 Err(error) if self.close_sent => Event::Failed(error, Vec::new()),
                 Err(error) => {
                     let bytes = self
-                        .encoder
+                        .framer
                         .control(OPCODE_CLOSE, &error.code.to_be_bytes())
                         .expect("valid error code");
                     Event::Failed(error, bytes)
@@ -239,7 +239,7 @@ impl Session {
         if self.close_sent {
             return Err(ProtocolError::new(1002, "close already sent"));
         }
-        let frame = self.encoder.close(code, reason)?;
+        let frame = self.framer.close(code, reason)?;
         self.close_sent = true;
         Ok(frame)
     }

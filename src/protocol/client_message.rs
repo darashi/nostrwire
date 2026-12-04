@@ -5,7 +5,7 @@ use super::{
 use crate::crypto::write_hex;
 use crate::json::{self, Value, quote};
 use crate::prelude::*;
-use crate::{ParseError, Rejection, client};
+use crate::{ParseError, Rejection};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 /// A message from a client to a relay.
@@ -75,7 +75,7 @@ impl ClientMessage {
     /// Encode an `EVENT` from event JSON as stored, without parsing it, for
     /// example to publish events that a client keeps as JSON. `event_json` is
     /// not checked: pass a JSON object of an event that was parsed before it
-    /// was stored. Frame the result with [`client::Encoder::text`].
+    /// was stored. Frame the result with [`client::Encoder::text`](crate::client::Encoder::text).
     ///
     /// ```
     /// use nostrwire::ClientMessage;
@@ -184,20 +184,6 @@ impl ClientMessage {
         }
         out.push(']');
         out
-    }
-
-    /// Encode this message as one WebSocket text frame with the connection's
-    /// encoder from [`client::Connection::encoder`]. The frame is masked and,
-    /// when permessage-deflate was agreed, compressed. Only a client encoder
-    /// is accepted, because a relay rejects unmasked frames:
-    ///
-    /// ```compile_fail,E0308
-    /// let encoder = nostrwire::relay::Connection::upgraded().encoder();
-    /// let id = nostrwire::SubscriptionId::new("s").unwrap();
-    /// nostrwire::ClientMessage::close(id).to_frame(encoder);
-    /// ```
-    pub fn to_frame(&self, encoder: client::Encoder) -> Vec<u8> {
-        encoder.text(&self.to_json())
     }
 
     /// Decode a client message, checking its structure. Use [`Event::verify`]

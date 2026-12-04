@@ -3,7 +3,7 @@
 nostrwire converts between socket bytes and Nostr messages, for relays and for clients. It is Sans-I/O: the application owns the socket, the threads and the clock, and nostrwire only turns bytes into typed messages and messages into bytes.
 
 - `no_std`: uses only `core` and `alloc`, with no dependencies and no `unsafe` code. Builds for `wasm32-unknown-unknown` and for bare-metal targets with atomic compare-and-swap, such as `riscv32imac-unknown-none-elf`. Requires Rust 1.88.
-- Handles the HTTP upgrade, WebSocket framing and permessage-deflate (RFC 6455, RFC 7692) on both sides.
+- Handles the HTTP upgrade, WebSocket framing and permessage-deflate (RFC 6455, RFC 7692) on both sides, compressing by default.
 - Covers NIP-01 messages, filters and filter matching, BIP-340 signature verification, and NIPs 42, 45, 50, 67 and 77.
 - Makes invalid messages unrepresentable: an empty or overlong subscription ID, a request without filters and an empty tag cannot be built, so every message you build is one the peer accepts.
 - Does not handle private keys. You sign events with a signer of your choice.
@@ -12,7 +12,7 @@ nostrwire converts between socket bytes and Nostr messages, for relays and for c
 
 Both roles work the same way. Create one connection per socket. Pass bytes read from the socket as a slice (`&[u8]`) to `connection.receive(&mut input)`. The connection handles the HTTP upgrade and reassembles WebSocket frames into Nostr messages. Each call returns at most one result and advances `input` past the consumed bytes. Handle the result, then call again with the remaining slice until the method returns `None`. The connection keeps partial headers and frames between reads.
 
-To send, call `to_frame(encoder)` on a message to get a complete WebSocket text frame, where `encoder` comes from `connection.encoder()`. A relay connection returns a `relay::Encoder`, which `RelayMessage::to_frame` takes, and a client connection returns a `client::Encoder`, which `ClientMessage::to_frame` takes, so `to_frame` cannot frame a message for the wrong side. For a message that these types do not model, `encoder.text(json)` frames arbitrary text. It masks the frame as the encoder's role requires but does not check which side the text is for. The encoder is `Copy`, so a writer thread can keep its own.
+To send, call `encoder.frame(&message)` to get a complete WebSocket text frame. The encoder arrives with `Received::Opened` when the connection opens. A relay gets a `relay::Encoder`, which frames only a `RelayMessage`, and a client gets a `client::Encoder`, which frames only a `ClientMessage`, so a message cannot be framed for the wrong side. For a message that these types do not model, `encoder.text(json)` frames arbitrary text. It masks the frame as the encoder's role requires but does not check which side the text is for. Every message goes through the one encoder, because compressed messages refer to earlier ones; a writer thread can own it.
 
 This client subscribes to notes over a blocking `TcpStream` and prints each relay message:
 
@@ -28,6 +28,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut socket = TcpStream::connect(connection.address().unwrap())?;
     socket.write_all(&connection.request())?;
     let mut buffer = [0; 4096];
+    let mut encoder = None;
     loop {
         let n = socket.read(&mut buffer)?;
         if n == 0 {
@@ -36,11 +37,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut input = &buffer[..n];
         while let Some(received) = connection.receive(&mut input) {
             match received {
-                Received::Opened { .. } => {
+                Received::Opened { encoder: agreed, .. } => {
+                    let encoder = encoder.insert(agreed);
                     let mut notes = Filter::default();
                     notes.kinds = Some([1].into());
                     let req = ClientMessage::req(SubscriptionId::new("notes")?, notes);
-                    socket.write_all(&req.to_frame(connection.encoder()))?;
+                    socket.write_all(&encoder.frame(&req))?;
                 }
                 Received::Message { text, .. } => println!("{text}"),
                 Received::Invalid { error, text } => eprintln!("{error}: {text}"),
@@ -69,8 +71,8 @@ Create one `nostrwire::relay::Connection::default()` per client socket.
 | `nostrwire::relay::Received` | Application action |
 | --- | --- |
 | `Message { message, text }` | Handle the decoded `ClientMessage`, including authentication, count, and reconciliation requests. `text` is the message as received. For an `EVENT`, `ClientMessage::event_json_of(&text)` returns the event object as written, for storage that takes event JSON as is. |
-| `Invalid { reply, error, text }` | The Nostr message `text` was malformed. Write `reply.to_frame(connection.encoder())` to send the error response. The `ParseError` names the problem. |
-| `Opened { response, headers, path }` | Write the HTTP upgrade response, then continue. The headers include proxy fields such as `x-forwarded-for`. From now on, encode outgoing messages with `connection.encoder()`. |
+| `Invalid { reply, error, text }` | The Nostr message `text` was malformed. Write `encoder.frame(&reply)` to send the error response. The `ParseError` names the problem. |
+| `Opened { response, headers, path, encoder }` | Write the HTTP upgrade response, then continue. The headers include proxy fields such as `x-forwarded-for`. From now on, encode outgoing messages with `encoder`. |
 | `HttpRequest { method, headers, path, default_response }` | For an ordinary request without a body, such as a NIP-11 `GET` with `Accept: application/nostr+json`, write the default response or choose an HTTP response using the method and headers, then close the socket. The default answers `GET` and `HEAD` with a short text, a CORS preflight (`OPTIONS`) with headers that allow any origin, as NIP-11 asks, and other methods with 405. |
 | `Write(bytes)` | Write these bytes (a Pong), then continue. |
 | `WriteAndClose(bytes)` | Write these bytes (an HTTP error or the echo of the client's Close), then close the socket. The bytes are empty when the client answers a Close you sent. |
@@ -80,18 +82,18 @@ At EOF, call `connection.receive_eof()`. Write any bytes it returns before closi
 
 ### Send to a client
 
-Call `to_frame(encoder)` on a `RelayMessage`. The encoder compresses the frame when the client agreed to permessage-deflate. Constructors such as `RelayMessage::ok`, `eose`, `closed`, `notice` and `count` leave the optional fields empty, and `RelayMessage::event` takes an `Event` or an `Arc<Event>`. Replies take the `SubscriptionId` from the client's request, which was checked when it was parsed. For storage that keeps events as JSON, `RelayMessage::event_json(&id, stored)` builds the `EVENT` without parsing the event again; frame it with `encoder.text`. It escapes the ID but trusts `stored` to be an event that was parsed before it was stored.
+Call `encoder.frame(&message)` with a `RelayMessage`. The encoder compresses the frame when the client agreed to permessage-deflate. Constructors such as `RelayMessage::ok`, `eose`, `closed`, `notice` and `count` leave the optional fields empty, and `RelayMessage::event` takes an `Event` or an `Arc<Event>`. Replies take the `SubscriptionId` from the client's request, which was checked when it was parsed. For storage that keeps events as JSON, `RelayMessage::event_json(&id, stored)` builds the `EVENT` without parsing the event again; frame it with `encoder.text`. It escapes the ID but trusts `stored` to be an event that was parsed before it was stored.
 
 ```rust
 use std::io::{self, Write};
 use nostrwire::{RelayMessage, SubscriptionId, relay::Encoder};
 
-fn send_eose(socket: &mut impl Write, encoder: Encoder, id: &SubscriptionId) -> io::Result<()> {
-    socket.write_all(&RelayMessage::eose(id.clone()).to_frame(encoder))
+fn send_eose(socket: &mut impl Write, encoder: &mut Encoder, id: &SubscriptionId) -> io::Result<()> {
+    socket.write_all(&encoder.frame(&RelayMessage::eose(id.clone())))
 }
 ```
 
-Each message is compressed on its own and relay frames are not masked, so connections with equal relay encoders get identical frames and a broadcast can be encoded once per distinct encoder.
+Write frames in the order the encoder returned them; see [Compression](#compression).
 
 To end a connection, write `connection.close(code, reason)?` and keep reading until `WriteAndClose` arrives. `connection.ping(payload)?` encodes a keepalive Ping.
 
@@ -107,7 +109,7 @@ limits.max_message_bytes = 512 * 1024;
 let connection = relay::Connection::default()
     .with_limits(limits)
     .with_path("/nostr")
-    .with_deflate();
+    .with_compression(websocket::Compression::new(10));
 ```
 
 | Setting | Default | Effect |
@@ -115,9 +117,10 @@ let connection = relay::Connection::default()
 | `with_limits` | 16 KiB of HTTP request headers, 1 MiB per incoming message | Larger requests get 400, and larger messages close the connection with 1009. With compression, the message limit applies to the decompressed size. |
 | `with_path` | `/` | Accept the upgrade and ordinary GETs at this path, ignoring any query. Other paths get 404. |
 | `with_any_path` | | Accept every path that starts with `/`. Route or reject by the `path` in `Opened` or `HttpRequest`. |
-| `with_deflate` | Off | Accept a permessage-deflate (RFC 7692) offer. Compressed incoming messages are decompressed transparently, and `connection.encoder()` compresses outgoing frames without referring to earlier messages. |
+| `with_compression` | `Compression::default()`, a 12-bit window | Accept a permessage-deflate (RFC 7692) offer and compress outgoing messages with the given window; see [Compression](#compression). Compressed incoming messages are decompressed transparently. |
+| `without_compression` | | Decline every permessage-deflate offer. |
 
-When the application handles the HTTP upgrade itself, for example in an HTTP server framework, use `relay::Connection::upgraded()` instead, which does not compress. To compress, pass the request's `Sec-WebSocket-Extensions` values to `relay::Connection::upgraded_with_deflate(offer)`, and send the value it returns as `Sec-WebSocket-Extensions` in the 101 response.
+When the application handles the HTTP upgrade itself, for example in an HTTP server framework, use `relay::Connection::upgraded()` instead, which returns the connection and an encoder that does not compress. To compress, pass the request's `Sec-WebSocket-Extensions` values to `relay::Connection::upgraded_with_extensions(offer, Compression::default())`, and send the value it returns as `Sec-WebSocket-Extensions` in the 101 response.
 
 ## Client
 
@@ -133,7 +136,7 @@ The `seed` is 32 secret random bytes, fresh for each connection. A client must m
 | --- | --- |
 | `Message { message, text }` | Handle the decoded `RelayMessage`. Call `Event::verify` on events from relays you do not trust. `text` is the message as received, and `RelayMessage::event_json_of(&text)` returns the event object of an `EVENT`. |
 | `Invalid { error, text }` | The relay sent a malformed or unknown message `text`. The `ParseError` names the problem. The connection stays open. |
-| `Opened { headers }` | The relay accepted the upgrade. From now on, encode outgoing messages with `connection.encoder()`. |
+| `Opened { headers, encoder }` | The relay accepted the upgrade. From now on, encode outgoing messages with `encoder`. |
 | `Refused { status, headers }` | The relay answered with a final HTTP status other than 101, such as 404 or a redirect with a `location` header. Close the socket. Interim 1xx responses before it, such as 103 Early Hints, are skipped. |
 | `Write(bytes)` | Write these bytes (a Pong), then continue. |
 | `WriteAndClose(bytes)` | Write these bytes (the echo of the relay's Close). Then shut down the socket's write side, read until EOF or a timeout, and close the socket, so the relay closes the TCP connection first (RFC 6455 section 7.1.1). The bytes are empty when the relay answers a Close you sent. |
@@ -143,20 +146,20 @@ Frames that arrive in the same read as the upgrade response are kept and decoded
 
 ### Send to a relay
 
-Call `to_frame(encoder)` on a `ClientMessage`. The frame is masked, and compressed when the relay agreed to permessage-deflate. `ClientMessage::req`, `count` and `close` build the common requests, and `Filter::default()` with its fields set builds a filter. A request takes one `Filter`, or `Filters::new(first, rest)` for several, so it always has at least one, as NIP-01 requires. `Filters::try_from(vec)` checks a list built at run time. `SubscriptionId::new` checks that an ID is non-empty and at most 64 characters, as NIP-01 requires.
+Call `encoder.frame(&message)` with a `ClientMessage`. The frame is masked, and compressed when the relay agreed to permessage-deflate. `ClientMessage::req`, `count` and `close` build the common requests, and `Filter::default()` with its fields set builds a filter. A request takes one `Filter`, or `Filters::new(first, rest)` for several, so it always has at least one, as NIP-01 requires. `Filters::try_from(vec)` checks a list built at run time. `SubscriptionId::new` checks that an ID is non-empty and at most 64 characters, as NIP-01 requires.
 
 ```rust
 use nostrwire::{ClientMessage, Filter, SubscriptionId, client};
 
-let mut connection = client::Connection::new("wss://relay.example/", [7; 32]).unwrap();
+let (mut connection, mut encoder) = client::Connection::upgraded([7; 32]);
 let mut notes = Filter::default();
 notes.kinds = Some([1].into());
 notes.limit = Some(10);
 let req = ClientMessage::req(SubscriptionId::new("notes").unwrap(), notes);
 assert_eq!(req.to_json(), r#"["REQ","notes",{"kinds":[1],"limit":10}]"#);
-let frame = req.to_frame(connection.encoder());
+let frame = encoder.frame(&req);
 assert_eq!(frame[1] & 0x80, 0x80); // masked
-assert!(connection.close(1000, "").is_err()); // not open yet
+assert!(connection.close(1000, "").is_ok());
 ```
 
 To end a connection, write `connection.close(1000, "")?` and keep reading until `WriteAndClose` arrives, then close the socket as that row describes. `close` returns an error if a Close was already sent. `connection.ping(payload)?` encodes a keepalive Ping.
@@ -166,9 +169,24 @@ To end a connection, write `connection.close(1000, "")?` and keep reading until 
 | Setting | Default | Effect |
 | --- | --- | --- |
 | `with_limits` | 16 KiB of HTTP response headers, 1 MiB per incoming message | Longer response headers, counting any interim 1xx responses before them, fail the upgrade, and larger messages close the connection with 1009. With compression, the message limit applies to the decompressed size. |
-| `with_deflate` | Off | Offer permessage-deflate with `client_max_window_bits`. When the relay agrees, incoming messages are decompressed transparently and outgoing frames are compressed. |
+| `with_compression` | `Compression::default()`, a 12-bit window | Offer permessage-deflate with `client_max_window_bits` and, when the relay agrees, compress outgoing messages with the given window; see [Compression](#compression). Incoming messages are decompressed transparently. |
+| `without_compression` | | Offer no permessage-deflate. |
 
-When the application performs the HTTP upgrade itself, use `client::Connection::upgraded(seed)`. Its `request()` is empty and it does not compress. To compress, offer `client::Connection::DEFLATE_OFFER` as `Sec-WebSocket-Extensions` in the request and pass the response's values to `client::Connection::upgraded_with_deflate(seed, agreed)`.
+When the application performs the HTTP upgrade itself, use `client::Connection::upgraded(seed)`, which returns the connection and an encoder that does not compress. Its `request()` is empty. To compress, offer `client::Connection::DEFLATE_OFFER` as `Sec-WebSocket-Extensions` in the request and pass the response's values to `client::Connection::upgraded_with_extensions(seed, Compression::default(), agreed)`.
+
+## Compression
+
+Both roles offer or accept permessage-deflate by default, with a 12-bit window. `with_compression(Compression::new(window_bits))` chooses another window, and `without_compression()` turns compression off. The peer must agree in the handshake; otherwise nothing is compressed. Compressed messages use context takeover: each refers to the earlier ones through a window of `2^window_bits` bytes, from 8 to 15, so a stream of similar messages, such as search results, gets much smaller frames.
+
+| `window_bits` | Window memory per connection | Frame bytes per text byte |
+| --- | --- | --- |
+| 10 | about 9 KiB | 45% |
+| 12 | about 37 KiB | 40% |
+| 15 | about 295 KiB | 40% |
+
+The ratios are for the benchmark's stream of 2,000 `EVENT` messages, the events in `tests/data/events.jsonl` with random IDs and signatures. Compressing each message on its own gives 72% on the same stream. Other streams compress differently. The window costs memory on every connection, so a relay with many connections may choose a small one.
+
+Every message must go through the connection's one encoder, and every frame it returns must be written, in the order it returned them, because the peer decompresses each message with the ones before it. Ping, Pong and Close frames from the connection may be written in between. So a compressed broadcast is encoded once per connection. When the peer asks for no context takeover, the encoder compresses each message on its own instead.
 
 ## Sign events
 
@@ -270,7 +288,7 @@ The message tests use events signed by an independent implementation. The signat
 
 ## Benchmarks
 
-Run `cargo bench --offline --bench relay_paths` to measure event verification, JSON parsing, relay message encoding, compression, and the relay receive path. The `relay/receive/*` results cover a whole `relay::Connection::receive` call on a masked client frame: WebSocket frame decoding plus parsing the client message. The sized items send a `REQ` whose `search` string pads it to that many bytes, and `deflate-event` sends a compressed `EVENT`. The `relay/frame-only/*` items send text that the JSON parser rejects at its first byte, so they measure frame decoding, unmasking and UTF-8 validation alone. Parsing the long string still dominates the sized `REQ` items, so look for framing regressions in the `frame-only` items. Each result is the median of five timed batches, in nanoseconds per operation. To compare revisions, use the same inputs, Rust toolchain, and build flags for both runs.
+Run `cargo bench --offline --bench relay_paths` to measure event verification, JSON parsing, relay message encoding, compression, and the relay receive path. The `relay/receive/*` results cover a whole `relay::Connection::receive` call on a masked client frame: WebSocket frame decoding plus parsing the client message. The sized items send a `REQ` whose `search` string pads it to that many bytes, and `deflate-event` sends compressed copies of one `EVENT` through the client's window. The `deflate/*/event-stream` items compress a stream of different `EVENT`s, one message per operation, each on its own (`alone`) or with context takeover at each window size. The `relay/frame-only/*` items send text that the JSON parser rejects at its first byte, so they measure frame decoding, unmasking and UTF-8 validation alone. Parsing the long string still dominates the sized `REQ` items, so look for framing regressions in the `frame-only` items. Each result is the median of five timed batches, in nanoseconds per operation. To compare revisions, use the same inputs, Rust toolchain, and build flags for both runs.
 
 ## Specifications
 

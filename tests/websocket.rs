@@ -37,7 +37,10 @@ fn socket_bytes_to_client_message_and_relay_message_to_socket_bytes() {
     let mut connection = Connection::default();
     let mut request = REQUEST.as_bytes();
     let Some(Received::Opened {
-        response, headers, ..
+        response,
+        headers,
+        mut encoder,
+        ..
     }) = connection.receive(&mut request)
     else {
         panic!("expected HTTP upgrade response");
@@ -103,15 +106,12 @@ fn socket_bytes_to_client_message_and_relay_message_to_socket_bytes() {
     assert_eq!(close, &[0x88, 2, 3, 232]);
 
     let response = RelayMessage::eose(subscription.clone());
-    assert_eq!(
-        response.to_frame(connection.encoder()),
-        b"\x81\x10[\"EOSE\",\"notes\"]"
-    );
+    assert_eq!(encoder.frame(&response), b"\x81\x10[\"EOSE\",\"notes\"]");
 }
 
 #[test]
 fn extension_messages_share_an_open_websocket() {
-    let mut connection = Connection::upgraded();
+    let (mut connection, mut encoder) = Connection::upgraded();
     let wire = [
         frame(0x01, br#"["COUNT","q","#),
         frame(0x80, br#"{"search":"rust"}]"#),
@@ -134,7 +134,7 @@ fn extension_messages_share_an_open_websocket() {
     );
     assert!(input.is_empty());
     assert_eq!(
-        RelayMessage::Auth("xyz".into()).to_frame(connection.encoder()),
+        encoder.frame(&RelayMessage::Auth("xyz".into())),
         b"\x81\x0e[\"AUTH\",\"xyz\"]"
     );
 }
@@ -162,7 +162,7 @@ fn relay_connection_handles_http_and_transport_errors() {
         Some(Received::WriteAndClose(bytes)) if bytes.starts_with(b"HTTP/1.1 404 ")));
 
     // An unmasked client frame fails with 1002, and the Close frame says so.
-    let mut connection = Connection::upgraded();
+    let (mut connection, _) = Connection::upgraded();
     let Some(Received::Failed { error, bytes }) = connection.receive(&mut &[0x81, 0][..]) else {
         panic!("expected a protocol error");
     };
@@ -197,6 +197,7 @@ fn pipelined_upgrade_fragmented_utf8_and_ping_at_every_split() {
                 ("sec-websocket-version".into(), "13".into()),
             ],
             path: "/".into(),
+            encoder: Connection::upgraded().1,
         },
         Received::Write(vec![0x8a, 2, b'h', b'i']),
         Received::Message {
@@ -366,7 +367,7 @@ fn frame_lengths_and_server_encoding() {
     for len in [13, 125, 126, 65535, 65536] {
         let text = format!(r#"["CLOSE","s"]{}"#, " ".repeat(len - 13));
         let data = frame(0x81, text.as_bytes());
-        let mut connection = Connection::upgraded();
+        let (mut connection, mut encoder) = Connection::upgraded();
         let mut events = Vec::new();
         for chunk in data.chunks(3) {
             events.extend(feed(&mut connection, chunk));
@@ -378,7 +379,7 @@ fn frame_lengths_and_server_encoding() {
                 text: text.clone(),
             }]
         );
-        let output = connection.encoder().text(&text);
+        let output = encoder.text(&text);
         assert_eq!(output[0], 0x81);
         assert_eq!(output[1], data[1] & 127);
         let header = data.len() - len - 4;
@@ -386,7 +387,7 @@ fn frame_lengths_and_server_encoding() {
         assert_eq!(&output[header..], text.as_bytes());
     }
     // An empty text frame decodes to an empty, malformed message.
-    let empty = feed(&mut Connection::upgraded(), &frame(0x81, b""));
+    let empty = feed(&mut Connection::upgraded().0, &frame(0x81, b""));
     assert!(matches!(
         &empty[..],
         [Received::Invalid {
@@ -394,7 +395,7 @@ fn frame_lengths_and_server_encoding() {
             ..
         }]
     ));
-    assert_eq!(Connection::upgraded().encoder().text(""), [0x81, 0]);
+    assert_eq!(Connection::upgraded().1.text(""), [0x81, 0]);
 }
 
 #[test]
@@ -412,7 +413,7 @@ fn protocol_errors_return_a_close_code_and_stop_decoding() {
         (frame(0x88, &[1]), 1002),
         (frame(0x88, &1006u16.to_be_bytes()), 1002),
     ] {
-        let mut connection = Connection::upgraded();
+        let (mut connection, _) = Connection::upgraded();
         let input = [
             frame(0x81, br#"["CLOSE","before"]"#),
             data,
@@ -438,7 +439,7 @@ fn close_and_eof() {
     assert!(connection.receive_eof().is_none());
 
     let close = 1000u16.to_be_bytes();
-    let mut connection = Connection::upgraded();
+    let (mut connection, _) = Connection::upgraded();
     let events = feed(
         &mut connection,
         &[frame(0x88, &close), frame(0x81, b"after close")].concat(),
@@ -447,7 +448,7 @@ fn close_and_eof() {
     assert_eq!(events, [Received::WriteAndClose(vec![0x88, 2, 3, 232])]);
     assert!(connection.receive_eof().is_none());
 
-    let mut connection = Connection::upgraded();
+    let (mut connection, _) = Connection::upgraded();
     let text = frame(0x81, b"truncated");
     assert!(feed(&mut connection, &text[..text.len() - 1]).is_empty());
     assert!(connection.receive_eof().is_none());
@@ -463,12 +464,15 @@ fn limits_are_configurable() {
     );
     limits.max_message_bytes = 4;
     let data = frame(0x81, b"hello");
-    let default = feed(&mut Connection::upgraded(), &data);
+    let default = feed(&mut Connection::upgraded().0, &data);
     assert!(matches!(&default[..], [Received::Invalid { .. }]));
-    let limited = feed(&mut Connection::upgraded().with_limits(limits), &data);
+    let limited = feed(&mut Connection::upgraded().0.with_limits(limits), &data);
     assert!(matches!(&limited[..], [Received::Failed { error, .. }] if error.code == 1009));
     let fragments = [frame(0x01, b"he"), frame(0x80, b"llo")].concat();
-    let limited = feed(&mut Connection::upgraded().with_limits(limits), &fragments);
+    let limited = feed(
+        &mut Connection::upgraded().0.with_limits(limits),
+        &fragments,
+    );
     assert!(matches!(&limited[..], [Received::Failed { error, .. }] if error.code == 1009));
 
     let mut limits = websocket::Limits::default();

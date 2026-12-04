@@ -1,4 +1,5 @@
 use nostrwire::relay::{Connection, Received};
+use nostrwire::websocket::Compression;
 use nostrwire::{ClientMessage, Event, RelayMessage, SubscriptionId, Tag, client};
 use std::hint::black_box;
 use std::time::{Duration, Instant};
@@ -29,25 +30,25 @@ fn measure<T>(name: &str, mut operation: impl FnMut() -> T) {
 }
 
 fn event_paths(name: &str, event: Event) {
-    let encoder = Connection::upgraded().encoder();
+    let (_, mut encoder) = Connection::upgraded();
     let json = event.to_json();
     let reply = RelayMessage::event(sid("notes"), event);
     measure(&format!("event/parse/{name}"), || {
         Event::from_json(black_box(&json)).unwrap()
     });
     measure(&format!("event/frame/{name}"), || {
-        black_box(&reply).to_frame(encoder)
+        encoder.frame(black_box(&reply))
     });
 }
 
 // A masked text frame of `text`, as a client sends it.
 fn client_frame(text: &str) -> Vec<u8> {
-    client::Connection::upgraded([7; 32]).encoder().text(text)
+    client::Connection::upgraded([7; 32]).1.text(text)
 }
 
 // Feed `wire` to the relay in chunks and time the whole receive path.
 fn receive(name: &str, wire: &[u8], chunk_size: usize, expect: fn(&Received) -> bool) {
-    let mut connection = Connection::upgraded();
+    let (mut connection, _) = Connection::upgraded();
     let mut feed = |wire: &[u8]| {
         let mut received = None;
         for mut chunk in wire.chunks(chunk_size) {
@@ -118,8 +119,8 @@ fn main() {
     tagged.tags = (0..80).map(|i| Tag::new("t", [i.to_string()])).collect();
     event_paths("many-tags", tagged);
     let ok = RelayMessage::ok(events[0].id, true, "");
-    let encoder = Connection::upgraded().encoder();
-    measure("ok/frame", || black_box(&ok).to_frame(encoder));
+    let (_, mut encoder) = Connection::upgraded();
+    measure("ok/frame", || encoder.frame(black_box(&ok)));
     measure("req/parse", || {
         ClientMessage::parse(black_box(r#"["REQ","notes",{"kinds":[1,7],"limit":25}]"#)).unwrap()
     });
@@ -130,28 +131,78 @@ fn main() {
     receive_frame_only(65537, 65537 + 14);
     receive_frame_only(65537, 1024);
     deflate_paths(&events[0]);
+    deflate_streams(&events);
+}
+
+// Compress a stream of EVENT messages, many windows long, whose IDs and
+// signatures all differ, one message per operation.
+fn deflate_streams(events: &[Event]) {
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut random = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state as u8
+    };
+    let stream: Vec<String> = (0..2000)
+        .map(|i| {
+            let mut event = events[i % events.len()].clone();
+            event.id = std::array::from_fn(|_| random());
+            event.sig = std::array::from_fn(|_| random());
+            format!(r#"["EVENT","notes",{}]"#, event.to_json())
+        })
+        .collect();
+    // A client that forbids context takeover gets each message compressed
+    // on its own.
+    for (name, offer, window_bits) in [
+        (
+            "alone",
+            "permessage-deflate; server_no_context_takeover",
+            15,
+        ),
+        ("context-10", client::Connection::DEFLATE_OFFER, 10),
+        ("context-12", client::Connection::DEFLATE_OFFER, 12),
+        ("context-15", client::Connection::DEFLATE_OFFER, 15),
+    ] {
+        let compression = Compression::new(window_bits);
+        let (_, mut encoder, _) = Connection::upgraded_with_extensions(offer, compression);
+        let mut messages = stream.iter().cycle();
+        measure(&format!("deflate/{name}/event-stream"), || {
+            encoder.text(black_box(messages.next().unwrap()))
+        });
+    }
 }
 
 fn deflate_paths(event: &Event) {
+    let compression = Compression::new(15);
     let mut client = client::Connection::new("ws://x/", [7; 32])
         .unwrap()
-        .with_deflate();
-    let mut connection = Connection::default().with_deflate();
-    let Some(Received::Opened { response, .. }) = connection.receive(&mut &client.request()[..])
+        .with_compression(compression);
+    let mut connection = Connection::default().with_compression(compression);
+    let Some(Received::Opened {
+        response,
+        mut encoder,
+        ..
+    }) = connection.receive(&mut &client.request()[..])
     else {
         panic!("expected an upgrade");
     };
-    assert!(matches!(
-        client.receive(&mut &response[..]),
-        Some(client::Received::Opened { .. })
-    ));
-    let encoder = connection.encoder();
+    let Some(client::Received::Opened {
+        encoder: mut client_encoder,
+        ..
+    }) = client.receive(&mut &response[..])
+    else {
+        panic!("expected the client to open");
+    };
+    // Each operation refers back to the frames before it, as on a real
+    // connection that sends the same event again and again.
     let reply = RelayMessage::event(sid("notes"), event.clone());
-    measure("deflate/frame/event", || {
-        black_box(&reply).to_frame(encoder)
-    });
+    measure("deflate/frame/event", || encoder.frame(black_box(&reply)));
 
-    let wire = ClientMessage::Event(event.clone()).to_frame(client.encoder());
+    // The relay decodes a stream of compressed copies of one event, one
+    // frame per operation, through the client's window.
+    let event = ClientMessage::Event(event.clone());
+    let wire = client_encoder.frame(&event);
     assert_ne!(wire[0] & 0x40, 0, "the client frame is compressed");
     let received = connection.receive(&mut wire.as_slice());
     assert!(
@@ -164,7 +215,11 @@ fn deflate_paths(event: &Event) {
         ),
         "{received:?}"
     );
+    let frames: Vec<Vec<u8>> = (0..1024).map(|_| client_encoder.frame(&event)).collect();
+    let mut frames = frames.iter().cycle();
     measure("relay/receive/deflate-event", || {
-        connection.receive(&mut black_box(wire.as_slice())).unwrap()
+        connection
+            .receive(&mut black_box(frames.next().unwrap().as_slice()))
+            .unwrap()
     });
 }

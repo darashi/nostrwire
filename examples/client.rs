@@ -28,8 +28,7 @@ fn main() -> io::Result<()> {
         return Err(io::Error::other("this example supports only ws:// URLs"));
     }
     let mut connection = Connection::new(&url, seed())
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?
-        .with_deflate();
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     let (host, port) = connection.address().expect("built from a URL");
     let mut socket = TcpStream::connect((host, port))?;
     socket.write_all(&connection.request())?;
@@ -43,6 +42,8 @@ fn main() -> io::Result<()> {
     };
     let request = SubscriptionId::new("notes").expect("a short literal ID is valid");
     let mut buffer = [0; 8192];
+    // The encoder comes with the upgrade, before any relay message.
+    let mut encoder = None;
     loop {
         let size = match socket.read(&mut buffer) {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -55,11 +56,13 @@ fn main() -> io::Result<()> {
         let mut input = &buffer[..size];
         while let Some(received) = connection.receive(&mut input) {
             match received {
-                Received::Opened { .. } => {
-                    let compressed = connection.encoder().compresses();
+                Received::Opened {
+                    encoder: agreed, ..
+                } => {
+                    let compressed = agreed.compresses();
                     eprintln!("Connected to {url} (compression: {compressed})");
-                    let publish = ClientMessage::Event(note.clone());
-                    socket.write_all(&publish.to_frame(connection.encoder()))?;
+                    let encoder = encoder.insert(agreed);
+                    socket.write_all(&encoder.frame(&ClientMessage::Event(note.clone())))?;
                 }
                 Received::Message { message, text } => {
                     println!("{text}");
@@ -69,7 +72,8 @@ fn main() -> io::Result<()> {
                             notes.kinds = Some([1].into());
                             notes.limit = Some(10);
                             let req = ClientMessage::req(request.clone(), notes);
-                            socket.write_all(&req.to_frame(connection.encoder()))?;
+                            let encoder = encoder.as_mut().expect("opened before messages");
+                            socket.write_all(&encoder.frame(&req))?;
                         }
                         RelayMessage::Eose { subscription, .. } if subscription == request => {
                             // Keep reading until the relay answers the Close. A

@@ -2,10 +2,10 @@ use super::{
     Event, NegentropyMessage, SubscriptionId, is_event_command, negentropy, parse_hex, string,
     subscription, write_strings,
 };
+use crate::ParseError;
 use crate::crypto::{Hex, unhex_bytes, write_hex};
 use crate::json::{self, Value, quote};
 use crate::prelude::*;
-use crate::{ParseError, relay};
 use alloc::sync::Arc;
 use core::fmt::Write;
 
@@ -98,7 +98,7 @@ impl RelayMessage {
     /// this serves storage that keeps events as JSON. The subscription ID is
     /// escaped, but `event_json` is not checked: pass a JSON object of an event
     /// that was parsed before it was stored. Frame the result with
-    /// [`relay::Encoder::text`].
+    /// [`relay::Encoder::text`](crate::relay::Encoder::text).
     ///
     /// ```
     /// use nostrwire::{RelayMessage, SubscriptionId};
@@ -257,19 +257,6 @@ impl RelayMessage {
                 ));
             }
         })
-    }
-
-    /// Encode this message as one WebSocket text frame with the connection's
-    /// encoder from [`relay::Connection::encoder`], compressing it when
-    /// permessage-deflate was agreed. Only a relay encoder is accepted,
-    /// because a client rejects masked frames:
-    ///
-    /// ```compile_fail,E0308
-    /// let encoder = nostrwire::client::Connection::upgraded([0; 32]).encoder();
-    /// nostrwire::RelayMessage::notice("hi").to_frame(encoder);
-    /// ```
-    pub fn to_frame(&self, encoder: relay::Encoder) -> Vec<u8> {
-        encoder.text(&self.to_json())
     }
 
     /// Encode one WebSocket text message. The field types hold only values

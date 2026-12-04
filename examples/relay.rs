@@ -152,16 +152,18 @@ fn writer(mut socket: TcpStream) -> SyncSender<Outgoing> {
         // Messages are queued only after the upgrade response.
         let mut encoder = None;
         for output in queue {
-            let result = match (output, encoder) {
-                (Outgoing::Bytes(bytes), _) => socket.write_all(&bytes),
-                (Outgoing::Opened(response, agreed), _) => {
+            let result = match output {
+                Outgoing::Bytes(bytes) => socket.write_all(&bytes),
+                Outgoing::Opened(response, agreed) => {
                     encoder = Some(agreed);
                     socket.write_all(&response)
                 }
-                (Outgoing::Messages(messages), Some(encoder)) => messages
-                    .iter()
-                    .try_for_each(|msg| socket.write_all(&msg.to_frame(encoder))),
-                (Outgoing::Messages(_), None) => break,
+                Outgoing::Messages(messages) => match &mut encoder {
+                    Some(encoder) => messages
+                        .iter()
+                        .try_for_each(|msg| socket.write_all(&encoder.frame(msg))),
+                    None => break,
+                },
             };
             if result.is_err() {
                 break;
@@ -173,7 +175,7 @@ fn writer(mut socket: TcpStream) -> SyncSender<Outgoing> {
 }
 
 fn serve(socket: &mut TcpStream, relay: &Mutex<Relay>, id: usize) -> io::Result<Option<Vec<u8>>> {
-    let mut connection = Connection::default().with_deflate();
+    let mut connection = Connection::default();
     let mut buffer = [0; 8192];
     loop {
         let size = match socket.read(&mut buffer) {
@@ -188,8 +190,10 @@ fn serve(socket: &mut TcpStream, relay: &Mutex<Relay>, id: usize) -> io::Result<
             match received {
                 Received::Message { message, .. } => handle_message(relay, id, message),
                 Received::Invalid { reply, .. } => relay.lock().unwrap().reply(id, reply),
-                Received::Opened { response, .. } => {
-                    let opened = Outgoing::Opened(response, connection.encoder());
+                Received::Opened {
+                    response, encoder, ..
+                } => {
+                    let opened = Outgoing::Opened(response, encoder);
                     relay.lock().unwrap().send(id, opened);
                     socket.set_read_timeout(None)?;
                 }
