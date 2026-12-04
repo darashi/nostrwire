@@ -1,6 +1,6 @@
 use super::{
-    Event, NegentropyMessage, SubscriptionId, is_event_command, negentropy, parse_hex, string,
-    subscription, write_strings,
+    Event, NegentropyMessage, SubscriptionId, is_event_command, negentropy, parse_hex,
+    plain_event_message, string, subscription, write_strings,
 };
 use crate::ParseError;
 use crate::crypto::{Hex, unhex_bytes, write_hex};
@@ -192,6 +192,18 @@ impl RelayMessage {
     /// of an event from an untrusted relay. Unknown commands and malformed
     /// messages return a [`ParseError`].
     pub fn parse(text: &str) -> Result<Self, ParseError> {
+        if let Some((Some(subscription), event)) = plain_event_message(text, true) {
+            return Ok(Self::Event {
+                subscription,
+                event: Arc::new(event),
+            });
+        }
+        Self::parse_tree(text)
+    }
+
+    // Parsing through a JSON tree, for every message that is not a plain
+    // event.
+    pub(super) fn parse_tree(text: &str) -> Result<Self, ParseError> {
         let root = json::parse(text)?;
         let (command, args) = root
             .array()?

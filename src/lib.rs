@@ -31,6 +31,14 @@ mod protocol;
 pub mod relay;
 pub mod websocket;
 
+// Whether the target has SIMD, so byte loops over fixed-size arrays
+// vectorize. Without it, scalar forms of those loops are faster.
+const SIMD: bool = cfg!(any(
+    target_feature = "sse2",
+    target_feature = "neon",
+    target_feature = "simd128"
+));
+
 // What the standard library prelude would otherwise provide.
 mod prelude {
     pub(crate) use alloc::borrow::ToOwned;

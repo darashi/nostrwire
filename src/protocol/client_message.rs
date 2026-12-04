@@ -1,6 +1,6 @@
 use super::{
     AuthEvent, Event, Filter, Filters, NegentropyMessage, RelayMessage, SubscriptionId, negentropy,
-    parse_hex,
+    parse_hex, plain_event_message,
 };
 use crate::crypto::write_hex;
 use crate::json::{self, Value, quote};
@@ -191,6 +191,15 @@ impl ClientMessage {
     /// and the challenge and relay tags for this connection. A malformed
     /// message returns the [`ParseError`] together with the reply to send.
     pub fn parse(text: &str) -> Result<Self, Rejection> {
+        if let Some((_, event)) = plain_event_message(text, false) {
+            return Ok(Self::Event(event));
+        }
+        Self::parse_tree(text)
+    }
+
+    // Parsing through a JSON tree, for every message that is not a plain
+    // event.
+    pub(super) fn parse_tree(text: &str) -> Result<Self, Rejection> {
         let root = json::parse(text).map_err(notice)?;
         let (command, args) = root
             .array()

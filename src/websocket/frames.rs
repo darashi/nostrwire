@@ -16,9 +16,16 @@ enum Message {
 }
 
 // Transfer at most the missing bytes, leaving the next field or frame in input.
+// The buffer grows by doubling, as it would, but never past `size`, so a frame
+// that arrives in parts ends in a buffer of its own size.
 fn fill(buffer: &mut Vec<u8>, size: usize, input: &mut &[u8]) -> bool {
     let count = size.saturating_sub(buffer.len()).min(input.len());
     let (part, rest) = input.split_at(count);
+    let needed = buffer.len() + count;
+    if needed > buffer.capacity() {
+        let capacity = (2 * buffer.capacity()).max(needed).min(size);
+        buffer.reserve_exact(capacity - buffer.len());
+    }
     buffer.extend_from_slice(part);
     *input = rest;
     buffer.len() >= size

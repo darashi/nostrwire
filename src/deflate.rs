@@ -382,6 +382,26 @@ fn distance_code(distance: usize) -> usize {
 // never matched.
 const NONE: u32 = u32::MAX;
 
+// The length of the common prefix of two slices of equal length, compared
+// eight bytes at a time.
+fn match_length(a: &[u8], b: &[u8]) -> usize {
+    let (a_words, _) = a.as_chunks::<8>();
+    let (b_words, _) = b.as_chunks::<8>();
+    let mut len = 0;
+    for (x, y) in a_words.iter().zip(b_words) {
+        let diff = u64::from_le_bytes(*x) ^ u64::from_le_bytes(*y);
+        if diff != 0 {
+            return len + diff.trailing_zeros() as usize / 8;
+        }
+        len += 8;
+    }
+    len + a[len..]
+        .iter()
+        .zip(&b[len..])
+        .take_while(|(x, y)| x == y)
+        .count()
+}
+
 /// Hash chains for finding LZ77 matches of 3 to 258 bytes at distances of
 /// at most `window`. Positions are absolute: an index into the caller's
 /// buffer plus the `base` it passes, so that the caller can drop bytes from
@@ -450,11 +470,12 @@ impl Matcher {
                 break;
             }
             let start = i - distance;
-            let len = buf[start..start + max_len]
-                .iter()
-                .zip(&buf[i..i + max_len])
-                .take_while(|(a, b)| a == b)
-                .count();
+            // A candidate that differs at best_len cannot be longer.
+            if buf[start + best_len] != buf[i + best_len] {
+                candidate = self.previous[candidate as usize & mask];
+                continue;
+            }
+            let len = match_length(&buf[start..start + max_len], &buf[i..i + max_len]);
             if len > best_len {
                 (best_len, best_distance) = (len, distance);
                 if len == max_len {
@@ -596,13 +617,16 @@ fn code_lengths(freqs: &[u32], limit: usize, lengths: &mut [u8]) {
 /// Bit-reversed canonical codes for `lengths`, ready to write least
 /// significant bit first.
 const fn canonical<const N: usize>(lengths: &[u8; N]) -> [u16; N] {
+    // Most symbols of a short message are unused, and counting them would
+    // chain every increment of count[0] through memory.
     let mut count = [0u16; 16];
     let mut i = 0;
     while i < N {
-        count[lengths[i] as usize] += 1;
+        if lengths[i] > 0 {
+            count[lengths[i] as usize] += 1;
+        }
         i += 1;
     }
-    count[0] = 0;
     let mut next = [0u16; 16];
     let mut code = 0;
     let mut len = 1;
@@ -669,9 +693,15 @@ impl Counts {
     // Bits of the symbols and extra bits of a block coded with these lengths.
     fn bits(&self, literals: &[u8], distances: &[u8]) -> u64 {
         let mut bits = 0;
-        for (symbol, &count) in self.literals.iter().enumerate() {
-            let extra = symbol.checked_sub(257).map_or(0, |i| LENGTH_EXTRA[i]);
-            bits += u64::from(count) * u64::from(literals[symbol] + extra);
+        for (&count, &len) in self.literals[..257].iter().zip(literals) {
+            bits += u64::from(count) * u64::from(len);
+        }
+        for ((&count, &len), &extra) in self.literals[257..]
+            .iter()
+            .zip(&literals[257..])
+            .zip(&LENGTH_EXTRA)
+        {
+            bits += u64::from(count) * u64::from(len + extra);
         }
         for (symbol, &count) in self.distances.iter().enumerate() {
             bits += u64::from(count) * u64::from(distances[symbol] + DISTANCE_EXTRA[symbol]);

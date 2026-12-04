@@ -32,11 +32,27 @@ fn measure<T>(name: &str, mut operation: impl FnMut() -> T) {
 fn event_paths(name: &str, event: Event) {
     let (_, mut encoder) = Connection::upgraded();
     let json = event.to_json();
+    // Verification serializes and hashes the event before checking the
+    // signature.
+    measure(&format!("event/id/{name}"), || {
+        black_box(&event).computed_id()
+    });
     let reply = RelayMessage::event(sid("notes"), event);
     measure(&format!("event/parse/{name}"), || {
         Event::from_json(black_box(&json)).unwrap()
     });
     measure(&format!("event/frame/{name}"), || {
+        encoder.frame(black_box(&reply))
+    });
+    // Each operation frames the event again through one connection with the
+    // default compression. An event shorter than the window then becomes a
+    // reference to its previous copy; a longer one is compressed on its own
+    // content.
+    let (_, mut encoder, _) = Connection::upgraded_with_extensions(
+        client::Connection::DEFLATE_OFFER,
+        Compression::default(),
+    );
+    measure(&format!("event/deflate-frame/{name}"), || {
         encoder.frame(black_box(&reply))
     });
 }
@@ -112,12 +128,31 @@ fn main() {
     event_paths("plain", long.clone());
     long.content = long.content.replace("🚀 ", "🚀\n");
     event_paths("multiline", long);
+    // Kind 0 content is stringified JSON, so a profile escapes every quote.
+    let mut profile = events[0].clone();
+    profile.content = concat!(
+        r#"{"name":"alice","display_name":"Alice ⚡","about":"Building small tools for "#,
+        r#"Nostr relays and clients.\nBitcoin, Rust and coffee.\nDMs open.","#,
+        r#""picture":"https://example.com/avatars/alice.png","banner":"https://example.com/"#,
+        r#"banners/alice.jpg","nip05":"alice@example.com","lud16":"alice@example.com","#,
+        r#""website":"https://alice.example.com"}"#
+    )
+    .to_owned();
+    event_paths("profile", profile);
     let mut escaped = events[0].clone();
     escaped.content = "{\"x\":\"a\\b\"}\n".repeat(200);
     event_paths("escaped", escaped);
     let mut tagged = events[0].clone();
     tagged.tags = (0..80).map(|i| Tag::new("t", [i.to_string()])).collect();
     event_paths("many-tags", tagged);
+    // A follow list tags each followed key.
+    let mut follows = events[0].clone();
+    follows.kind = 3;
+    follows.content.clear();
+    follows.tags = (0..300u32)
+        .map(|i| Tag::new("p", [format!("{:064x}", i.wrapping_mul(0x9e37_79b9))]))
+        .collect();
+    event_paths("follows", follows);
     let ok = RelayMessage::ok(events[0].id, true, "");
     let (_, mut encoder) = Connection::upgraded();
     measure("ok/frame", || encoder.frame(black_box(&ok)));

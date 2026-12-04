@@ -40,30 +40,51 @@ pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
     blocks(data, |block| {
         let mut w = [0u32; 64];
         load_words(&mut w, block);
-        for i in 16..64 {
-            let x = w[i - 15];
-            let y = w[i - 2];
-            let s0 = x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3);
-            let s1 = y.rotate_right(17) ^ y.rotate_right(19) ^ (y >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
+        // Rather than shift a to h along after each round, round j of every
+        // eight reads variable r at index (r - j) mod 8, so that unrolled
+        // rounds keep every variable in place.
+        let mut v = state;
+        for (group, ks) in K.as_chunks::<8>().0.iter().enumerate() {
+            // The schedule for each group, beside its rounds.
+            if group >= 2 {
+                for i in 8 * group..8 * group + 8 {
+                    let x = w[i - 15];
+                    let y = w[i - 2];
+                    let s0 = x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3);
+                    let s1 = y.rotate_right(17) ^ y.rotate_right(19) ^ (y >> 10);
+                    w[i] = w[i - 16]
+                        .wrapping_add(s0)
+                        .wrapping_add(w[i - 7])
+                        .wrapping_add(s1);
+                }
+            }
+            let words = &w[8 * group..8 * group + 8];
+            for j in 0..8 {
+                let at = |r: usize| (r + 8 - j) % 8;
+                let (a, b, c, e, f, g, h) = (
+                    v[at(0)],
+                    v[at(1)],
+                    v[at(2)],
+                    v[at(4)],
+                    v[at(5)],
+                    v[at(6)],
+                    v[at(7)],
+                );
+                let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+                let choice = g ^ (e & (f ^ g));
+                // Terms that do not wait on e first, so that they are ready.
+                let t1 = h
+                    .wrapping_add(ks[j])
+                    .wrapping_add(words[j])
+                    .wrapping_add(choice)
+                    .wrapping_add(s1);
+                let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+                let t2 = s0.wrapping_add((a & b) | (c & (a | b)));
+                v[at(3)] = v[at(3)].wrapping_add(t1);
+                v[at(7)] = t1.wrapping_add(t2);
+            }
         }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
-        for (k, word) in K.into_iter().zip(w) {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let choice = (e & f) ^ (!e & g);
-            let t1 = h
-                .wrapping_add(s1)
-                .wrapping_add(choice)
-                .wrapping_add(k)
-                .wrapping_add(word);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let t2 = s0.wrapping_add((a & b) ^ (a & c) ^ (b & c));
-            [a, b, c, d, e, f, g, h] = [t1.wrapping_add(t2), a, b, c, d.wrapping_add(t1), e, f, g];
-        }
-        for (s, v) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+        for (s, v) in state.iter_mut().zip(v) {
             *s = s.wrapping_add(v);
         }
     });
@@ -107,4 +128,37 @@ pub(crate) fn sha1(data: &[u8]) -> [u8; 20] {
         bytes.copy_from_slice(&word.to_be_bytes());
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::Hex;
+    use crate::prelude::*;
+
+    // FIPS 180-2 examples, including one that pads into a second block, and
+    // a million bytes.
+    #[test]
+    fn sha256_matches_the_standard_examples() {
+        for (data, digest) in [
+            (
+                b"".to_vec(),
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ),
+            (
+                b"abc".to_vec(),
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ),
+            (
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq".to_vec(),
+                "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+            ),
+            (
+                vec![b'a'; 1_000_000],
+                "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0",
+            ),
+        ] {
+            assert_eq!(Hex(&sha256(&data)).to_string(), digest);
+        }
+    }
 }
