@@ -326,6 +326,10 @@ impl Encoder {
         matches!(self.deflater, Some(Deflater::Context(_)))
     }
 
+    pub(crate) fn ping(&self, payload: &[u8]) -> Result<Vec<u8>, ProtocolError> {
+        self.framer.control(OPCODE_PING, payload)
+    }
+
     // One text frame. With context takeover every message is compressed,
     // even when that does not make it smaller, because the peer adds only
     // compressed messages to its window. Otherwise short messages, and

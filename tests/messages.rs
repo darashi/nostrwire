@@ -1,6 +1,6 @@
 use nostrwire::{
-    AuthEvent, ClientMessage, Event, Filter, Filters, NegentropyMessage, ParseError, Rejection,
-    RelayMessage, SubscriptionId, Tag, TagName, UnsignedEvent,
+    AuthEvent, ClientMessage, Event, Filter, Filters, KindClass, NegentropyMessage, ParseError,
+    Rejection, RelayMessage, SubscriptionId, Tag, TagName, UnsignedEvent,
 };
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -562,4 +562,32 @@ fn filter_lists_encode_as_arrays_and_match_like_a_req() {
         Filters::from_json(r#"[{"limit":-1}]"#),
         Err(ParseError::InvalidInteger)
     );
+}
+
+#[test]
+fn kind_classes_at_nip_01_boundaries() {
+    use KindClass::*;
+    let table = [
+        (0, Replaceable),
+        (1, Regular),
+        (2, Regular),
+        (3, Replaceable),
+        (4, Regular),
+        (44, Regular),
+        (45, Regular),
+        (999, Regular),
+        (1000, Regular),
+        (9999, Regular),
+        (10000, Replaceable),
+        (19999, Replaceable),
+        (20000, Ephemeral),
+        (29999, Ephemeral),
+        (30000, Addressable),
+        (39999, Addressable),
+        (40000, Regular),
+        (65535, Regular),
+    ];
+    for (kind, class) in table {
+        assert_eq!(KindClass::of(kind), class, "kind {kind}");
+    }
 }

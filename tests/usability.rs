@@ -264,9 +264,9 @@ fn paths_are_configurable_and_reported() {
 
 #[test]
 fn server_initiated_ping_and_close() {
-    let (mut connection, _) = Connection::upgraded();
-    assert_eq!(connection.ping(b"k").unwrap(), [0x89, 1, b'k']);
-    assert!(connection.ping(&[0; 126]).is_err());
+    let (mut connection, encoder) = Connection::upgraded();
+    assert_eq!(encoder.ping(b"k").unwrap(), [0x89, 1, b'k']);
+    assert!(encoder.ping(&[0; 126]).is_err());
     assert!(connection.close(1006, "").is_err());
     assert!(connection.close(1000, &"x".repeat(124)).is_err());
     assert_eq!(

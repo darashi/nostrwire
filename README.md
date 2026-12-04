@@ -95,7 +95,7 @@ fn send_eose(socket: &mut impl Write, encoder: &mut Encoder, id: &SubscriptionId
 
 Write frames in the order the encoder returned them; see [Compression](#compression).
 
-To end a connection, write `connection.close(code, reason)?` and keep reading until `WriteAndClose` arrives. `connection.ping(payload)?` encodes a keepalive Ping.
+To end a connection, write `connection.close(code, reason)?` and keep reading until `WriteAndClose` arrives. `encoder.ping(payload)?` encodes a keepalive Ping, so a writer task that holds only the encoder can send one.
 
 ### Configure the endpoint
 
@@ -162,7 +162,7 @@ assert_eq!(frame[1] & 0x80, 0x80); // masked
 assert!(connection.close(1000, "").is_ok());
 ```
 
-To end a connection, write `connection.close(1000, "")?` and keep reading until `WriteAndClose` arrives, then close the socket as that row describes. `close` returns an error if a Close was already sent. `connection.ping(payload)?` encodes a keepalive Ping.
+To end a connection, write `connection.close(1000, "")?` and keep reading until `WriteAndClose` arrives, then close the socket as that row describes. `close` returns an error if a Close was already sent. `encoder.ping(payload)?` encodes a keepalive Ping with a fresh mask, like every other frame.
 
 ### Configure the client
 
@@ -231,6 +231,8 @@ When using a WebSocket implementation that handles text messages, use the JSON f
 ## Match events and IDs
 
 `Filter::matches(&event)` checks the NIP-01 conditions: IDs, authors, kinds, `since`, `until` and single-letter tags. It ignores `limit`, which applies to the initial query, and `search`, whose meaning NIP-50 leaves to the relay. A `REQ` matches an event when any of its filters does, which `Filters::matches(&event)` checks. A relay can adjust a request's filters in place through `filters.iter_mut()`, for example to cap `limit`, and `Filters::to_json` encodes them as the JSON array that storage often takes. `Filter::tags` maps a `TagName`, one ASCII letter, to the accepted values, and an event matches when one of its tags with that name has an accepted first value. The values of `#e` and `#p` are strings like any other, compared as written, so filters from the wild parse even when they are not lowercase hex. `ids` and `authors` are bytes and must be lowercase hex. `Filter::to_json` encodes the tag conditions as `"#t":[...]` fields in letter order, and `Filter::from_json` decodes them. Parsing ignores fields that NIP-01 and NIP-50 do not define, including `#` fields whose name is not one letter, because clients send extensions that a relay may not know.
+
+`KindClass::of(event.kind)` classifies a kind as NIP-01 does: `Regular`, `Replaceable`, `Ephemeral` or `Addressable`. Kinds that NIP-01 leaves undefined are regular.
 
 `nostrwire::hex::encode` and `nostrwire::hex::decode::<32>` convert IDs, public keys and signatures to and from the lowercase hex that NIP-01 requires.
 

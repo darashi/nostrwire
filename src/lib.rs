@@ -50,8 +50,8 @@ mod prelude {
 
 pub use error::{ParseError, Rejection};
 pub use protocol::{
-    AuthEvent, ClientMessage, Event, Filter, Filters, InvalidSignature, NegentropyMessage,
-    NotAuthEvent, RelayMessage, SubscriptionId, Tag, TagName, UnsignedEvent,
+    AuthEvent, ClientMessage, Event, Filter, Filters, InvalidSignature, KindClass,
+    NegentropyMessage, NotAuthEvent, RelayMessage, SubscriptionId, Tag, TagName, UnsignedEvent,
 };
 
 #[cfg(doctest)]

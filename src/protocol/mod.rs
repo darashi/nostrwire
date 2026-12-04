@@ -38,6 +38,42 @@ pub struct Event {
     pub sig: [u8; 64],
 }
 
+/// How a relay stores events of a kind, as NIP-01 classifies kinds.
+///
+/// Kinds that NIP-01 leaves undefined are treated as regular, as relays do.
+///
+/// ```
+/// use nostrwire::KindClass;
+///
+/// assert_eq!(KindClass::of(1), KindClass::Regular);
+/// assert_eq!(KindClass::of(20001), KindClass::Ephemeral);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum KindClass {
+    /// Stored as is: kinds 1, 2, 4–44, 1000–9999 and every undefined kind.
+    Regular,
+    /// Only the newest event per kind and author is kept: kinds 0, 3 and
+    /// 10000–19999.
+    Replaceable,
+    /// Not stored: kinds 20000–29999.
+    Ephemeral,
+    /// Only the newest event per kind, author and `d` tag value is kept:
+    /// kinds 30000–39999.
+    Addressable,
+}
+
+impl KindClass {
+    /// The class of `kind`.
+    pub const fn of(kind: u16) -> Self {
+        match kind {
+            0 | 3 | 10000..20000 => Self::Replaceable,
+            20000..30000 => Self::Ephemeral,
+            30000..40000 => Self::Addressable,
+            _ => Self::Regular,
+        }
+    }
+}
+
 /// An event before it is signed: the fields that its ID covers.
 ///
 /// nostrwire does not handle private keys. Sign [`UnsignedEvent::id`] with a

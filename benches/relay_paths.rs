@@ -8,7 +8,12 @@ fn sid(id: &str) -> SubscriptionId {
     SubscriptionId::new(id).unwrap()
 }
 
-fn measure<T>(name: &str, mut operation: impl FnMut() -> T) {
+fn measure<T>(name: &str, operation: impl FnMut() -> T) {
+    println!("{name:36} {:>11.1} ns/op", time(operation));
+}
+
+// Nanoseconds per operation: the median of five timed batches.
+fn time<T>(mut operation: impl FnMut() -> T) -> f64 {
     let mut sample = |iterations| {
         let start = Instant::now();
         for _ in 0..iterations {
@@ -25,8 +30,7 @@ fn measure<T>(name: &str, mut operation: impl FnMut() -> T) {
         *duration = sample(iterations);
     }
     samples.sort_unstable();
-    let ns = samples[2].as_secs_f64() * 1e9 / f64::from(iterations);
-    println!("{name:36} {ns:>11.1} ns/op");
+    samples[2].as_secs_f64() * 1e9 / f64::from(iterations)
 }
 
 fn event_paths(name: &str, event: Event) {
@@ -169,24 +173,44 @@ fn main() {
     deflate_streams(&events);
 }
 
-// Compress a stream of EVENT messages, many windows long, whose IDs and
-// signatures all differ, one message per operation.
+// Compress a stream of EVENT messages, one message per operation, and
+// report the frame bytes per text byte over one pass of the stream. By
+// default the stream is many windows long: the test events with random IDs
+// and signatures. NOSTRWIRE_BENCH_EVENTS names a file of events to send
+// instead, one event object or `["EVENT",{...}]` per line.
 fn deflate_streams(events: &[Event]) {
-    let mut state = 0x2545_f491_4f6c_dd1du64;
-    let mut random = || {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        state as u8
+    let stream: Vec<String> = match std::env::var_os("NOSTRWIRE_BENCH_EVENTS") {
+        Some(path) => std::fs::read_to_string(path)
+            .expect("NOSTRWIRE_BENCH_EVENTS names a readable file")
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                let event = match ClientMessage::parse(line) {
+                    Ok(ClientMessage::Event(event)) => event,
+                    _ => Event::from_json(line).expect("an event per line"),
+                };
+                format!(r#"["EVENT","notes",{}]"#, event.to_json())
+            })
+            .collect(),
+        None => {
+            let mut state = 0x2545_f491_4f6c_dd1du64;
+            let mut random = || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            };
+            (0..2000)
+                .map(|i| {
+                    let mut event = events[i % events.len()].clone();
+                    event.id = std::array::from_fn(|_| random());
+                    event.sig = std::array::from_fn(|_| random());
+                    format!(r#"["EVENT","notes",{}]"#, event.to_json())
+                })
+                .collect()
+        }
     };
-    let stream: Vec<String> = (0..2000)
-        .map(|i| {
-            let mut event = events[i % events.len()].clone();
-            event.id = std::array::from_fn(|_| random());
-            event.sig = std::array::from_fn(|_| random());
-            format!(r#"["EVENT","notes",{}]"#, event.to_json())
-        })
-        .collect();
+    let text_bytes: usize = stream.iter().map(String::len).sum();
     // A client that forbids context takeover gets each message compressed
     // on its own.
     for (name, offer, window_bits) in [
@@ -200,11 +224,15 @@ fn deflate_streams(events: &[Event]) {
         ("context-15", client::Connection::DEFLATE_OFFER, 15),
     ] {
         let compression = Compression::new(window_bits);
-        let (_, mut encoder, _) = Connection::upgraded_with_extensions(offer, compression);
+        let encoder = || Connection::upgraded_with_extensions(offer, compression).1;
+        let mut first_pass = encoder();
+        let frame_bytes: usize = stream.iter().map(|text| first_pass.text(text).len()).sum();
+        let ratio = 100.0 * frame_bytes as f64 / text_bytes as f64;
+        let mut encoder = encoder();
         let mut messages = stream.iter().cycle();
-        measure(&format!("deflate/{name}/event-stream"), || {
-            encoder.text(black_box(messages.next().unwrap()))
-        });
+        let ns = time(|| encoder.text(black_box(messages.next().unwrap())));
+        let name = format!("deflate/{name}/event-stream");
+        println!("{name:36} {ns:>11.1} ns/op {ratio:>6.1}% of text");
     }
 }
 

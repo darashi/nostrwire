@@ -320,24 +320,46 @@ fn messages_flow_both_ways_with_and_without_compression() {
 fn ping_pong_in_both_directions() {
     let Open {
         mut client,
+        to_relay,
         mut relay,
-        ..
+        to_client,
     } = open(connect(), relay::Connection::default());
     // The relay answers the client's masked Ping with an unmasked Pong.
-    let [relay::Received::Write(pong)] = &relay_feed(&mut relay, &client.ping(b"c").unwrap())[..]
+    let [relay::Received::Write(pong)] = &relay_feed(&mut relay, &to_relay.ping(b"c").unwrap())[..]
     else {
         panic!("expected a Pong");
     };
     assert_eq!(pong, &[0x8a, 1, b'c']);
     assert!(client_feed(&mut client, pong).is_empty());
     // The client answers the relay's Ping with a masked Pong.
-    let [client::Received::Write(pong)] = &client_feed(&mut client, &relay.ping(b"r").unwrap())[..]
+    let [client::Received::Write(pong)] =
+        &client_feed(&mut client, &to_client.ping(b"r").unwrap())[..]
     else {
         panic!("expected a Pong");
     };
     assert_eq!(pong[..2], [0x8a, 0x81]);
     assert!(relay_feed(&mut relay, pong).is_empty());
-    assert!(client.ping(&[0; 126]).is_err());
+    assert!(to_relay.ping(&[0; 126]).is_err());
+    assert!(to_client.ping(&[0; 126]).is_err());
+}
+
+#[test]
+fn every_client_frame_gets_a_new_mask() {
+    let Open { mut to_relay, .. } = open(connect(), relay::Connection::default());
+    // Identical Pings and messages from one encoder must not share a mask
+    // (RFC 6455 section 10.3).
+    let mut frames: Vec<_> = (0..4).map(|_| to_relay.ping(b"same").unwrap()).collect();
+    frames.extend((0..4).map(|_| to_relay.text("same")));
+    let mut masks: Vec<[u8; 4]> = frames
+        .iter()
+        .map(|frame| {
+            assert_eq!(frame[1] & 0x80, 0x80);
+            frame[2..6].try_into().unwrap()
+        })
+        .collect();
+    masks.sort();
+    masks.dedup();
+    assert_eq!(masks.len(), frames.len());
 }
 
 #[test]
@@ -996,7 +1018,7 @@ fn compressed_messages_refer_back_in_both_directions() {
         wire.extend(to_client.frame(message));
         // Control frames may come in between.
         if i % 7 == 0 {
-            wire.extend(relay.ping(b"p").unwrap());
+            wire.extend(to_client.ping(b"p").unwrap());
         }
     }
     let received = client_feed(&mut client, &wire);

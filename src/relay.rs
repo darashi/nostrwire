@@ -18,9 +18,7 @@
 //! ```
 use crate::prelude::*;
 use crate::websocket::http::{self, Deflate, PERMESSAGE_DEFLATE, has_token, window_bits};
-use crate::websocket::{
-    self, Compression, Event, Framer, Limits, OPCODE_PING, ProtocolError, Session,
-};
+use crate::websocket::{self, Compression, Event, Framer, Limits, ProtocolError, Session};
 use crate::{ClientMessage, ParseError, Rejection, RelayMessage};
 use core::fmt;
 
@@ -120,9 +118,9 @@ pub enum Received {
 ///
 /// With compression, each message refers to the ones before it, so every
 /// message must go through this one encoder and every frame it returns must
-/// be written, in the order it returned them. Ping, Pong and Close frames from the
-/// [`Connection`] may be written in between. A writer thread can own the
-/// encoder.
+/// be written, in the order it returned them. Pings from [`Encoder::ping`] and
+/// Pong and Close frames from the [`Connection`] may be written in between. A
+/// writer thread can own the encoder.
 #[derive(PartialEq, Eq)]
 pub struct Encoder(websocket::Encoder);
 
@@ -162,6 +160,12 @@ impl Encoder {
     /// compressed on its own.
     pub fn refers_back(&self) -> bool {
         self.0.refers_back()
+    }
+
+    /// Encode a Ping frame, for example to keep an idle connection alive. The
+    /// payload is at most 125 bytes.
+    pub fn ping(&self, payload: &[u8]) -> Result<Vec<u8>, ProtocolError> {
+        self.0.ping(payload)
     }
 }
 
@@ -345,12 +349,6 @@ impl Connection {
             State::Handshake(buffer) if !buffer.is_empty() => Some(reject(BAD)),
             _ => None,
         }
-    }
-
-    /// Encode a Ping frame, for example to keep an idle connection alive. The
-    /// payload is at most 125 bytes.
-    pub fn ping(&self, payload: &[u8]) -> Result<Vec<u8>, ProtocolError> {
-        Framer::relay().control(OPCODE_PING, payload)
     }
 
     /// Encode a Close frame to end the connection, such as 1008 with a reason

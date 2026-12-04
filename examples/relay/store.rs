@@ -1,4 +1,4 @@
-use nostrwire::{AuthEvent, Event, Filter};
+use nostrwire::{AuthEvent, Event, Filter, KindClass};
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -22,9 +22,9 @@ pub(super) fn matches(filter: &Filter, event: &Event) -> bool {
 }
 
 fn address(event: &Event) -> Option<(u16, &[u8; 32], &str)> {
-    let identifier = match event.kind {
-        0 | 3 | 10000..=19999 => "",
-        30000..=39999 => event
+    let identifier = match KindClass::of(event.kind) {
+        KindClass::Replaceable => "",
+        KindClass::Addressable => event
             .tags
             .iter()
             .find(|tag| tag.name() == "d")
@@ -62,7 +62,7 @@ impl Store {
             let old_id = old.id;
             self.events.remove(&old_id);
         }
-        if !(20000..30000).contains(&event.kind) {
+        if KindClass::of(event.kind) != KindClass::Ephemeral {
             self.events.insert(event.id, Arc::clone(event));
         }
         Ok(())
