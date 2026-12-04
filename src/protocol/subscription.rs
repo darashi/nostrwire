@@ -6,12 +6,15 @@ use core::fmt;
 use core::ops::Deref;
 use core::str::FromStr;
 
-/// A NIP-01 subscription ID: a non-empty string of at most 64 characters.
+/// A NIP-01 subscription ID: a non-empty string of at most 64 characters,
+/// counted as Unicode scalar values. NIP-01 does not say how to count, so a
+/// peer that counts bytes may refuse a long non-ASCII ID.
 ///
-/// Requests, their replies and NIP-77 sessions carry one, so every message
-/// that encodes one is accepted by the peer. A relay echoes the ID it received
-/// into its replies without checking it again, and a client checks a literal
-/// ID once:
+/// NIP-01 sets the limit for `REQ`. nostrwire applies it to the IDs of
+/// `COUNT` requests and NIP-77 sessions too, which set no limit of their own;
+/// NIP-77 keeps its session IDs apart from `REQ` IDs. A relay echoes the ID
+/// it received into its replies without checking it again, and a client
+/// checks a literal ID once:
 ///
 /// ```
 /// use nostrwire::{ClientMessage, Filter, RelayMessage, SubscriptionId};

@@ -37,17 +37,11 @@ fn client_message_errors() {
             Err(Rejection { reply: RelayMessage::Closed { subscription, .. }, .. }) if subscription == "x"
         ));
     }
-    let no_filters = (
-        ParseError::NoFilters,
-        "invalid: expected at least one filter",
-    );
     let non_string = (
         ParseError::WrongType("a string"),
         "invalid: expected a string",
     );
     for (command, filters, (error, reply)) in [
-        ("REQ", "", no_filters),
-        ("COUNT", "", no_filters),
         ("REQ", r##",{"#t":[1]}"##, non_string),
         ("COUNT", r##",{},{"#t":[1]}"##, non_string),
     ] {
@@ -58,6 +52,16 @@ fn client_message_errors() {
                 reply: RelayMessage::closed(sid("q"), reply),
             })
         );
+    }
+    // NIP-01 sets no minimum number of filters.
+    for request in [r#"["REQ","q"]"#, r#"["COUNT","q"]"#] {
+        let parsed = ClientMessage::parse(request).unwrap();
+        assert_eq!(parsed.to_json(), request);
+        let (ClientMessage::Req { filters, .. } | ClientMessage::Count { filters, .. }) = parsed
+        else {
+            panic!("expected REQ or COUNT: {parsed:?}")
+        };
+        assert!(filters.is_empty());
     }
     for notice in [r#"["CLOSE",""]"#, r#"["WHAT"]"#, "[]", "not json"] {
         assert!(matches!(

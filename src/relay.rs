@@ -22,20 +22,34 @@ use crate::websocket::{self, Compression, Event, Framer, Limits, ProtocolError, 
 use crate::{ClientMessage, ParseError, Rejection, RelayMessage};
 use core::fmt;
 
-const GET_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\n\
-    Content-Type: text/plain; charset=utf-8\r\n\
-    Connection: close\r\n\r\n\
-    Please use a Nostr client to connect.";
-const HEAD_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\n\
-    Content-Type: text/plain; charset=utf-8\r\n\
-    Connection: close\r\n\r\n";
-// NIP-11 asks relays to accept CORS requests, so a preflight succeeds.
-const OPTIONS_RESPONSE: &[u8] = b"HTTP/1.1 204 No Content\r\n\
-    Allow: GET, HEAD, OPTIONS\r\n\
-    Access-Control-Allow-Origin: *\r\n\
-    Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n\
-    Access-Control-Allow-Headers: *\r\n\
-    Connection: close\r\n\r\n";
+// NIP-11 requires relays to accept CORS requests by sending these headers.
+// A browser's NIP-11 GET is a simple request without a preflight, so the
+// GET and HEAD responses carry them as well as the OPTIONS one.
+macro_rules! cors {
+    () => {
+        "Access-Control-Allow-Origin: *\r\n\
+        Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n\
+        Access-Control-Allow-Headers: *\r\n"
+    };
+}
+const GET_RESPONSE: &[u8] = concat!(
+    "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n",
+    cors!(),
+    "Connection: close\r\n\r\nPlease use a Nostr client to connect."
+)
+.as_bytes();
+const HEAD_RESPONSE: &[u8] = concat!(
+    "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n",
+    cors!(),
+    "Connection: close\r\n\r\n"
+)
+.as_bytes();
+const OPTIONS_RESPONSE: &[u8] = concat!(
+    "HTTP/1.1 204 No Content\r\nAllow: GET, HEAD, OPTIONS\r\n",
+    cors!(),
+    "Connection: close\r\n\r\n"
+)
+.as_bytes();
 const OTHER_RESPONSE: &[u8] = b"HTTP/1.1 405 Method Not Allowed\r\n\
     Allow: GET, HEAD, OPTIONS\r\n\
     Connection: close\r\n\
@@ -57,6 +71,7 @@ pub enum Received {
     Invalid {
         /// The reply to send: a `NOTICE`, an `OK` for an event whose ID could
         /// be read, or a `CLOSED` or `NEG-ERR` for the request's subscription.
+        /// A `NEG-ERR` ends that NIP-77 session, so drop any state kept for it.
         reply: RelayMessage,
         /// What is wrong with the message.
         error: ParseError,
@@ -89,9 +104,11 @@ pub enum Received {
         path: String,
         /// A ready-to-send response for the method: 200 OK with the text
         /// "Please use a Nostr client to connect." for `GET`, the same
-        /// headers without the text for `HEAD`, 204 with CORS headers
-        /// allowing any origin for `OPTIONS`, as NIP-11 asks, and 405 Method
-        /// Not Allowed for other methods.
+        /// headers without the text for `HEAD`, 204 for `OPTIONS`, and 405
+        /// Method Not Allowed for other methods. The `GET`, `HEAD` and
+        /// `OPTIONS` responses carry the `Access-Control-Allow-Origin`,
+        /// `-Methods` and `-Headers` headers that NIP-11 requires, allowing
+        /// any origin. A NIP-11 document sent instead needs the same headers.
         default_response: &'static [u8],
     },
     /// Write these bytes (a Pong) and continue.

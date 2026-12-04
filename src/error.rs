@@ -30,8 +30,6 @@ pub enum ParseError {
     EmptyTag,
     /// A subscription ID is empty or longer than 64 characters.
     InvalidSubscriptionId,
-    /// A `REQ` or `COUNT` has no filters.
-    NoFilters,
     /// A NIP-77 Negentropy message is not hex, in either case, with an even
     /// number of digits.
     InvalidNegentropyHex,
@@ -57,7 +55,6 @@ impl fmt::Display for ParseError {
             Self::InvalidHll => f.write_str("expected 256 hex-encoded hll registers"),
             Self::EmptyTag => f.write_str("empty event tag"),
             Self::InvalidSubscriptionId => f.write_str("invalid subscription ID"),
-            Self::NoFilters => f.write_str("expected at least one filter"),
             Self::InvalidNegentropyHex => f.write_str("invalid hex-encoded Negentropy message"),
             Self::EmptyNegentropyMessage => {
                 f.write_str("expected a non-empty hex-encoded Negentropy message")

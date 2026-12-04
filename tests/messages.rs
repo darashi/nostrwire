@@ -75,7 +75,7 @@ fn every_client_message_round_trips_through_json() {
         ClientMessage::Event(tagged()),
         ClientMessage::Auth(AuthEvent::try_from(auth).unwrap()),
         ClientMessage::req(sid("notes"), Filter::default()),
-        ClientMessage::req(sid("notes"), Filters::new(full_filter(), [kinds.clone()])),
+        ClientMessage::req(sid("notes"), vec![full_filter(), kinds.clone()]),
         ClientMessage::close(sid("notes")),
         ClientMessage::close(sid(&"🚀".repeat(64))),
         ClientMessage::count(sid("q"), kinds.clone()),
@@ -139,7 +139,7 @@ fn client_messages_encode_as_nip01_json() {
     filter.limit = Some(10);
     filter.tags.insert(tag("t"), ["rust".into()].into());
     assert_eq!(
-        ClientMessage::req(sid("notes"), Filters::new(filter, [Filter::default()])).to_json(),
+        ClientMessage::req(sid("notes"), vec![filter, Filter::default()]).to_json(),
         r##"["REQ","notes",{"kinds":[1],"#t":["rust"],"limit":10},{}]"##
     );
     assert_eq!(
@@ -297,10 +297,6 @@ fn malformed_relay_messages_name_the_problem() {
             r#"["WHAT","x"]"#,
             ParseError::Shape("unknown command or invalid message shape"),
         ),
-        (
-            r#"["EOSE","s",[],[]]"#,
-            ParseError::Shape("unknown command or invalid message shape"),
-        ),
         (r#"["NOTICE",1]"#, ParseError::WrongType("a string")),
         (
             &format!(r#"["OK","{id}","true",""]"#),
@@ -316,6 +312,7 @@ fn malformed_relay_messages_name_the_problem() {
             ParseError::InvalidHll,
         ),
         (r#"["NEG-ERR","s","m",-1]"#, ParseError::InvalidInteger),
+        (r#"["NEG-ERR","s","m","1e5"]"#, ParseError::InvalidInteger),
         (
             &format!(r#"["OK","{id}",true,"m","p","q"]"#),
             ParseError::Shape("unknown command or invalid message shape"),
@@ -535,7 +532,7 @@ fn filter_lists_encode_as_arrays_and_match_like_a_req() {
     by_kind.kinds = Some([note.kind].into());
     let mut other_kind = Filter::default();
     other_kind.kinds = Some([note.kind + 1].into());
-    let mut filters = Filters::new(other_kind.clone(), [by_kind.clone()]);
+    let mut filters = Filters::from(vec![other_kind.clone(), by_kind.clone()]);
     assert!(filters.matches(&note));
     assert!(!Filters::from(other_kind.clone()).matches(&note));
     filters[1] = other_kind.clone();
@@ -548,12 +545,12 @@ fn filter_lists_encode_as_arrays_and_match_like_a_req() {
     );
     assert_eq!(Filters::from_json(&json), Ok(filters));
     // The array form of a REQ's filters is what the REQ carries.
-    let req = ClientMessage::req(sid("s"), Filters::new(by_kind.clone(), [Filter::default()]));
+    let req = ClientMessage::req(sid("s"), vec![by_kind.clone(), Filter::default()]);
     let ClientMessage::Req { filters, .. } = ClientMessage::parse(&req.to_json()).unwrap() else {
         panic!("expected REQ")
     };
     assert_eq!(Filters::from_json(&filters.to_json()), Ok(filters));
-    assert_eq!(Filters::from_json("[]"), Err(ParseError::NoFilters));
+    assert_eq!(Filters::from_json("[]"), Ok(Filters::default()));
     assert_eq!(
         Filters::from_json("{}"),
         Err(ParseError::WrongType("an array"))

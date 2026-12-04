@@ -18,6 +18,41 @@ fn eose_distinguishes_omitted_empty_and_multiple_hints() {
         with_hints(&["auth", "finish", "custom\"hint"]).to_json(),
         r#"["EOSE","s",["auth","finish","custom\"hint"]]"#
     );
+    // Clients ignore unknown hints, so a malformed list still ends the
+    // stored events: odd hints are dropped and a non-list counts as none.
+    for (text, hints) in [
+        (r#"["EOSE","s",["more",1,null]]"#, Some(&["more"][..])),
+        (r#"["EOSE","s","more"]"#, None),
+        (r#"["EOSE","s",null]"#, None),
+        (r#"["EOSE","s",["more"],"later"]"#, Some(&["more"][..])),
+    ] {
+        assert_eq!(
+            RelayMessage::parse(text),
+            Ok(RelayMessage::Eose {
+                subscription: sid("s"),
+                hints: hints.map(|hints| hints.iter().map(|&s| s.to_owned()).collect()),
+            }),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn negentropy_errors_take_a_record_limit_as_a_number_or_a_string() {
+    for text in [
+        r#"["NEG-ERR","s","blocked: too many records",100000]"#,
+        r#"["NEG-ERR","s","blocked: too many records","100000"]"#,
+    ] {
+        assert_eq!(
+            RelayMessage::parse(text),
+            Ok(RelayMessage::NegErr {
+                subscription: sid("s"),
+                message: "blocked: too many records".into(),
+                max_records: Some(100_000),
+            }),
+            "{text}"
+        );
+    }
 }
 
 #[test]
@@ -99,7 +134,6 @@ fn count_and_req_accept_search_filters() {
         assert_eq!(filters[1].search, None);
     }
     for invalid in [
-        r#"["COUNT","query"]"#,
         r#"["COUNT","query",{"search":1}]"#,
         r#"["COUNT","query",{},false]"#,
     ] {

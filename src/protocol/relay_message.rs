@@ -130,8 +130,9 @@ impl RelayMessage {
         }
     }
 
-    /// An `OK` reply without the optional extra parameter. The message is
-    /// empty or a machine-readable prefix such as `invalid: ` and a reason.
+    /// An `OK` reply without the optional extra parameter. NIP-01 lets the
+    /// message be empty only when the event was accepted; otherwise it is a
+    /// machine-readable prefix such as `invalid: ` and a reason.
     pub fn ok(id: [u8; 32], accepted: bool, message: impl Into<String>) -> Self {
         Self::Ok {
             id,
@@ -221,12 +222,19 @@ impl RelayMessage {
                 message: string(message)?,
                 params: optional(params)?,
             },
-            ("EOSE", [id, hints @ ..]) if hints.len() <= 1 => Self::Eose {
+            // NIP-67 has clients ignore unknown hints, and a malformed hint
+            // list must not cost the client its end of stored events.
+            ("EOSE", [id, rest @ ..]) => Self::Eose {
                 subscription: subscription(id)?,
-                hints: hints
+                hints: rest
                     .first()
-                    .map(|hints| hints.array()?.iter().map(string).collect())
-                    .transpose()?,
+                    .and_then(|hints| hints.array().ok())
+                    .map(|hints| {
+                        hints
+                            .iter()
+                            .filter_map(|hint| hint.string().ok().map(str::to_owned))
+                            .collect()
+                    }),
             },
             ("CLOSED", [id, message, params @ ..]) if params.len() <= 1 => Self::Closed {
                 subscription: subscription(id)?,
@@ -261,7 +269,15 @@ impl RelayMessage {
             ("NEG-ERR", [id, message, rest @ ..]) if rest.len() <= 1 => Self::NegErr {
                 subscription: subscription(id)?,
                 message: string(message)?,
-                max_records: rest.first().map(Value::integer).transpose()?,
+                // NIP-77 leaves the type open: a number, or a decimal string
+                // like the stringified parameters of NIP-01.
+                max_records: rest
+                    .first()
+                    .map(|max| match max.string() {
+                        Ok(text) => text.parse().map_err(|_| ParseError::InvalidInteger),
+                        Err(_) => max.integer(),
+                    })
+                    .transpose()?,
             },
             _ => {
                 return Err(ParseError::Shape(
@@ -271,9 +287,10 @@ impl RelayMessage {
         })
     }
 
-    /// Encode one WebSocket text message. The field types hold only values
-    /// that NIP-01 allows, so [`RelayMessage::parse`] accepts every encoded
-    /// message and decodes it to an equal one.
+    /// Encode one WebSocket text message. [`RelayMessage::parse`] accepts
+    /// every encoded message and decodes it to an equal one. The types do not
+    /// check the free text that NIP-01 constrains: the machine-readable prefix
+    /// of an `OK` or `CLOSED` message and the form of its parameter.
     pub fn to_json(&self) -> String {
         let mut out = String::new();
         match self {

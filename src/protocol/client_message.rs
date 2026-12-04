@@ -121,9 +121,10 @@ impl ClientMessage {
         }
     }
 
-    /// Encode one WebSocket text message. The field types hold only values
-    /// that NIP-01 and its extensions allow, so [`ClientMessage::parse`]
-    /// accepts every encoded message and decodes it to an equal one.
+    /// Encode one WebSocket text message. [`ClientMessage::parse`] accepts
+    /// every encoded message and decodes it to an equal one. The types do not
+    /// check that the `#e` and `#p` values of a filter are lowercase hex, as
+    /// NIP-01 requires of a client.
     pub fn to_json(&self) -> String {
         let mut out = String::new();
         let command = |out: &mut String, name: &str, subscription: &str| {
@@ -236,8 +237,7 @@ impl ClientMessage {
                 let filters = rest
                     .iter()
                     .map(Filter::from_value)
-                    .collect::<json::Result<Vec<_>>>()
-                    .and_then(Filters::try_from);
+                    .collect::<json::Result<Filters>>();
                 match filters {
                     Ok(filters) if command == "COUNT" => Ok(Self::Count {
                         subscription,

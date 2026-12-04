@@ -53,7 +53,7 @@ fn socket_bytes_to_client_message_and_relay_message_to_socket_bytes() {
         frame(0x89, b"hi"),
         frame(0x8a, b"pong"),
         frame(0x80, br#"{"kinds":[1],"limit":0}]"#),
-        frame(0x81, br#"["REQ","bad"]"#),
+        frame(0x81, br#"["REQ","bad",1]"#),
         frame(0x81, br#"["CLOSE","notes"]"#),
         frame(0x88, &1000u16.to_be_bytes()),
     ]
@@ -100,8 +100,8 @@ fn socket_bytes_to_client_message_and_relay_message_to_socket_bytes() {
     assert_eq!(filters[0].limit, Some(0));
     assert_eq!(filters[0].kinds, Some([1].into()));
     assert_eq!(invalid, "bad");
-    assert_eq!(*error, ParseError::NoFilters);
-    assert_eq!(text, r#"["REQ","bad"]"#);
+    assert_eq!(*error, ParseError::WrongType("an object"));
+    assert_eq!(text, r#"["REQ","bad",1]"#);
     assert_eq!(closed, "notes");
     assert_eq!(close, &[0x88, 2, 3, 232]);
 
@@ -244,7 +244,7 @@ fn ordinary_root_get_delivers_headers_once() {
                 ("accept".into(), "text/plain".into()),
             ],
             path: "/".into(),
-            default_response: b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\nPlease use a Nostr client to connect.",
+            default_response: b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nConnection: close\r\n\r\nPlease use a Nostr client to connect.",
         }],
     );
     assert!(connection.receive_eof().is_none());
@@ -523,9 +523,14 @@ fn ordinary_requests_of_any_method_get_a_fitting_default() {
         );
         let (head, body) = response.split_once("\r\n\r\n").unwrap();
         assert_eq!(body.is_empty(), method != "GET", "{method}");
-        if method == "OPTIONS" {
-            assert!(head.contains("\r\nAccess-Control-Allow-Origin: *"));
-            assert!(head.contains("\r\nAccess-Control-Allow-Headers: *"));
+        // NIP-11 requires CORS headers, and a browser's GET has no preflight.
+        if !status.starts_with("405") {
+            for header in ["Origin: *", "Methods: GET, HEAD, OPTIONS", "Headers: *"] {
+                assert!(
+                    head.contains(&format!("\r\nAccess-Control-Allow-{header}")),
+                    "{method}"
+                );
+            }
         }
     }
     // Methods are tokens, and only a GET upgrades.

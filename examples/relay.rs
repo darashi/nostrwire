@@ -302,6 +302,26 @@ mod tests {
     }
 
     #[test]
+    fn requests_without_filters_match_nothing() {
+        let mut relay = Relay::default();
+        let publisher = connect(&mut relay, 1);
+        let subscriber = connect(&mut relay, 2);
+        let events = events();
+        relay.publish(1, events[0].clone());
+        messages(&publisher);
+        let none = sid("none");
+        relay.subscribe(2, none.clone(), filters(r#"["REQ","none"]"#));
+        assert_eq!(messages(&subscriber), [RelayMessage::eose(none)]);
+        assert_eq!(relay.store.count(&Filters::default()), 0);
+        relay.publish(1, events[1].clone());
+        assert_eq!(
+            messages(&publisher),
+            [RelayMessage::ok(events[1].id, true, "")]
+        );
+        assert!(subscriber.try_recv().is_err());
+    }
+
+    #[test]
     fn history_and_live_delivery_across_connections() {
         let mut relay = Relay::default();
         let publisher = connect(&mut relay, 1);

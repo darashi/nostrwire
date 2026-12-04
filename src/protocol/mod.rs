@@ -803,11 +803,12 @@ impl fmt::Display for TagName {
     }
 }
 
-/// The filters of a `REQ` or `COUNT`: at least one, as NIP-01 requires.
+/// The filters of a `REQ` or `COUNT`, whose union selects events.
 ///
-/// One filter converts with `into`, and [`Filters::new`] takes a first filter
-/// and any others, so neither can be empty. [`Filters::try_from`] checks a
-/// list built at run time:
+/// NIP-01 sets no minimum, so a request may have none. With no filters a
+/// request matches nothing: a relay answers such a `REQ` with `EOSE` alone
+/// and such a `COUNT` with zero. One filter converts with `into`, and so does
+/// a list:
 ///
 /// ```
 /// use nostrwire::{ClientMessage, Filter, Filters, SubscriptionId};
@@ -815,29 +816,13 @@ impl fmt::Display for TagName {
 /// let id = SubscriptionId::new("q").unwrap();
 /// let req = ClientMessage::req(id.clone(), Filter::default());
 /// assert_eq!(req.to_json(), r#"["REQ","q",{}]"#);
-/// let both = Filters::new(Filter::default(), [Filter::default()]);
+/// let both = vec![Filter::default(), Filter::default()];
 /// assert_eq!(ClientMessage::req(id, both).to_json(), r#"["REQ","q",{},{}]"#);
-/// assert_eq!(Filters::try_from(vec![Filter::default()]).unwrap().len(), 1);
-/// assert!(Filters::try_from(Vec::new()).is_err());
 /// ```
-///
-/// A list of filters is not `Filters`, because it may be empty:
-///
-/// ```compile_fail,E0277
-/// use nostrwire::{ClientMessage, Filter, SubscriptionId};
-///
-/// let id = SubscriptionId::new("q").unwrap();
-/// let req = ClientMessage::req(id, Vec::<Filter>::new());
-/// ```
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Filters(Vec<Filter>);
 
 impl Filters {
-    /// The filter `first` followed by `rest`.
-    pub fn new(first: Filter, rest: impl IntoIterator<Item = Filter>) -> Self {
-        Self(core::iter::once(first).chain(rest).collect())
-    }
-
     /// Whether any filter matches the event, as for a `REQ`.
     pub fn matches(&self, event: &Event) -> bool {
         self.0.iter().any(|filter| filter.matches(event))
@@ -848,8 +833,7 @@ impl Filters {
     /// ```
     /// use nostrwire::{Filter, Filters};
     ///
-    /// let mut filters = Filters::new(Filter::default(), [Filter::default()]);
-    /// // Filters can be changed in place, but not removed.
+    /// let mut filters = Filters::from(vec![Filter::default(), Filter::default()]);
     /// for filter in filters.iter_mut() {
     ///     filter.limit = Some(filter.limit.unwrap_or(100).min(500));
     /// }
@@ -869,15 +853,13 @@ impl Filters {
         out
     }
 
-    /// Decode a JSON array of filters. An empty array returns
-    /// [`ParseError::NoFilters`], as a request without filters does.
+    /// Decode a JSON array of filters, which may be empty.
     pub fn from_json(text: &str) -> Result<Self, ParseError> {
         json::parse(text)?
             .array()?
             .iter()
             .map(Filter::from_value)
-            .collect::<json::Result<Vec<_>>>()
-            .and_then(Self::try_from)
+            .collect::<json::Result<_>>()
     }
 }
 
@@ -888,30 +870,28 @@ impl From<Filter> for Filters {
     }
 }
 
-impl TryFrom<Vec<Filter>> for Filters {
-    type Error = ParseError;
+impl From<Vec<Filter>> for Filters {
+    fn from(filters: Vec<Filter>) -> Self {
+        Self(filters)
+    }
+}
 
-    /// Take a non-empty list. An empty one returns [`ParseError::NoFilters`],
-    /// as parsing a request without filters does.
-    fn try_from(filters: Vec<Filter>) -> Result<Self, ParseError> {
-        if filters.is_empty() {
-            return Err(ParseError::NoFilters);
-        }
-        Ok(Self(filters))
+impl FromIterator<Filter> for Filters {
+    fn from_iter<I: IntoIterator<Item = Filter>>(filters: I) -> Self {
+        Self(filters.into_iter().collect())
     }
 }
 
 impl Deref for Filters {
-    type Target = [Filter];
+    type Target = Vec<Filter>;
 
-    fn deref(&self) -> &[Filter] {
+    fn deref(&self) -> &Vec<Filter> {
         &self.0
     }
 }
 
-// A slice cannot change its length, so the filters stay non-empty.
 impl core::ops::DerefMut for Filters {
-    fn deref_mut(&mut self) -> &mut [Filter] {
+    fn deref_mut(&mut self) -> &mut Vec<Filter> {
         &mut self.0
     }
 }

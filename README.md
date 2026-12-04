@@ -5,7 +5,7 @@ nostrwire converts between socket bytes and Nostr messages, for relays and for c
 - `no_std`: uses only `core` and `alloc`, with no dependencies and no `unsafe` code. Builds for `wasm32-unknown-unknown` and for bare-metal targets with atomic compare-and-swap, such as `riscv32imac-unknown-none-elf`. Requires Rust 1.88.
 - Handles the HTTP upgrade, WebSocket framing and permessage-deflate (RFC 6455, RFC 7692) on both sides, compressing by default.
 - Covers NIP-01 messages, filters and filter matching, BIP-340 signature verification, and NIPs 42, 45, 50, 67 and 77.
-- Makes invalid messages unrepresentable: an empty or overlong subscription ID, a request without filters and an empty tag cannot be built, so every message you build is one the peer accepts.
+- Makes malformed messages unrepresentable: an empty or overlong subscription ID, a malformed ID or key and an empty tag cannot be built, so nostrwire parses every message it encodes. Free text is not checked: an `OK` or `CLOSED` message needs the machine-readable prefix that NIP-01 requires, and the `#e` and `#p` values of a filter need the lowercase hex it requires.
 - Does not handle private keys. You sign events with a signer of your choice.
 
 ## How it works
@@ -71,9 +71,9 @@ Create one `nostrwire::relay::Connection::default()` per client socket.
 | `nostrwire::relay::Received` | Application action |
 | --- | --- |
 | `Message { message, text }` | Handle the decoded `ClientMessage`, including authentication, count, and reconciliation requests. `text` is the message as received. For an `EVENT`, `ClientMessage::event_json_of(&text)` returns the event object as written, for storage that takes event JSON as is. |
-| `Invalid { reply, error, text }` | The Nostr message `text` was malformed. Write `encoder.frame(&reply)` to send the error response. The `ParseError` names the problem. |
+| `Invalid { reply, error, text }` | The Nostr message `text` was malformed. Write `encoder.frame(&reply)` to send the error response. The `ParseError` names the problem. A `NEG-ERR` reply ends that NIP-77 session, as NIP-77 says, so drop any state kept for it. |
 | `Opened { response, headers, path, encoder }` | Write the HTTP upgrade response, then continue. The headers include proxy fields such as `x-forwarded-for`. From now on, encode outgoing messages with `encoder`. |
-| `HttpRequest { method, headers, path, default_response }` | For an ordinary request without a body, such as a NIP-11 `GET` with `Accept: application/nostr+json`, write the default response or choose an HTTP response using the method and headers, then close the socket. The default answers `GET` and `HEAD` with a short text, a CORS preflight (`OPTIONS`) with headers that allow any origin, as NIP-11 asks, and other methods with 405. |
+| `HttpRequest { method, headers, path, default_response }` | For an ordinary request without a body, such as a NIP-11 `GET` with `Accept: application/nostr+json`, write the default response or choose an HTTP response using the method and headers, then close the socket. The default answers `GET` and `HEAD` with a short text, a CORS preflight (`OPTIONS`) with 204, and other methods with 405. Its `GET`, `HEAD` and `OPTIONS` responses carry the `Access-Control-Allow-Origin`, `Access-Control-Allow-Methods` and `Access-Control-Allow-Headers` headers that NIP-11 requires, allowing any origin. Send the same headers with a NIP-11 document, because a browser's `GET` for it has no preflight. |
 | `Write(bytes)` | Write these bytes (a Pong), then continue. |
 | `WriteAndClose(bytes)` | Write these bytes (an HTTP error or the echo of the client's Close), then close the socket. The bytes are empty when the client answers a Close you sent. |
 | `Failed { error, bytes }` | The client broke the WebSocket protocol. Write the Close frame in `bytes`, which carries `error.code`, then close the socket. The bytes are empty when you already sent a Close. |
@@ -146,7 +146,7 @@ Frames that arrive in the same read as the upgrade response are kept and decoded
 
 ### Send to a relay
 
-Call `encoder.frame(&message)` with a `ClientMessage`. The frame is masked, and compressed when the relay agreed to permessage-deflate. `ClientMessage::req`, `count` and `close` build the common requests, and `Filter::default()` with its fields set builds a filter. A request takes one `Filter`, or `Filters::new(first, rest)` for several, so it always has at least one, as NIP-01 requires. `Filters::try_from(vec)` checks a list built at run time. `SubscriptionId::new` checks that an ID is non-empty and at most 64 characters, as NIP-01 requires.
+Call `encoder.frame(&message)` with a `ClientMessage`. The frame is masked, and compressed when the relay agreed to permessage-deflate. `ClientMessage::req`, `count` and `close` build the common requests, and `Filter::default()` with its fields set builds a filter. A request takes one `Filter`, or a `Vec<Filter>` for several. `SubscriptionId::new` checks that an ID is non-empty and at most 64 characters, as NIP-01 requires.
 
 ```rust
 use nostrwire::{ClientMessage, Filter, SubscriptionId, client};
@@ -232,9 +232,9 @@ When using a WebSocket implementation that handles text messages, use the JSON f
 
 ## Match events and IDs
 
-`Filter::matches(&event)` checks the NIP-01 conditions: IDs, authors, kinds, `since`, `until` and single-letter tags. It ignores `limit`, which applies to the initial query, and `search`, whose meaning NIP-50 leaves to the relay. A `REQ` matches an event when any of its filters does, which `Filters::matches(&event)` checks. A relay can adjust a request's filters in place through `filters.iter_mut()`, for example to cap `limit`, and `Filters::to_json` encodes them as the JSON array that storage often takes. `Filter::tags` maps a `TagName`, one ASCII letter, to the accepted values, and an event matches when one of its tags with that name has an accepted first value. The values of `#e` and `#p` are strings like any other, compared as written, so filters from the wild parse even when they are not lowercase hex. `ids` and `authors` are bytes and must be lowercase hex. `Filter::to_json` encodes the tag conditions as `"#t":[...]` fields in letter order, and `Filter::from_json` decodes them. Parsing ignores fields that NIP-01 and NIP-50 do not define, including `#` fields whose name is not one letter, because clients send extensions that a relay may not know.
+`Filter::matches(&event)` checks the NIP-01 conditions: IDs, authors, kinds, `since`, `until` and single-letter tags. It ignores `limit`, which applies to the initial query, and `search`, whose meaning NIP-50 leaves to the relay. A `REQ` matches an event when any of its filters does, which `Filters::matches(&event)` checks. NIP-01 sets no minimum number of filters, so a `REQ` or `COUNT` may arrive with none; it matches nothing, and a relay answers with `EOSE` alone or a count of zero. A relay can adjust a request's filters in place, through `filters.iter_mut()` to cap `limit` or `filters.retain(..)` to drop some, and `Filters::to_json` encodes them as the JSON array that storage often takes. `Filter::tags` maps a `TagName`, one ASCII letter, to the accepted values, and an event matches when one of its tags with that name has an accepted first value. The values of `#e` and `#p` are strings like any other, compared as written, so filters from the wild parse even when they are not lowercase hex. `ids` and `authors` are bytes and must be lowercase hex. `Filter::to_json` encodes the tag conditions as `"#t":[...]` fields in letter order, and `Filter::from_json` decodes them. Parsing ignores fields that NIP-01 and NIP-50 do not define, including `#` fields whose name is not one letter, because clients send extensions that a relay may not know.
 
-`KindClass::of(event.kind)` classifies a kind as NIP-01 does: `Regular`, `Replaceable`, `Ephemeral` or `Addressable`. Kinds that NIP-01 leaves undefined are regular.
+`KindClass::of(event.kind)` classifies a kind as NIP-01 does: `Regular`, `Replaceable`, `Ephemeral` or `Addressable`. nostrwire treats the kinds that NIP-01 leaves undefined as regular, as relays do.
 
 `nostrwire::hex::encode` and `nostrwire::hex::decode::<32>` convert IDs, public keys and signatures to and from the lowercase hex that NIP-01 requires.
 
