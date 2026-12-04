@@ -117,7 +117,7 @@ let connection = relay::Connection::default()
 | `with_limits` | 16 KiB of HTTP request headers, 1 MiB per incoming message | Larger requests get 400, and larger messages close the connection with 1009. With compression, the message limit applies to the decompressed size. |
 | `with_path` | `/` | Accept the upgrade and ordinary GETs at this path, ignoring any query. Other paths get 404. |
 | `with_any_path` | | Accept every path that starts with `/`. Route or reject by the `path` in `Opened` or `HttpRequest`. |
-| `with_compression` | `Compression::default()`, a 12-bit window | Accept a permessage-deflate (RFC 7692) offer and compress outgoing messages with the given window; see [Compression](#compression). Compressed incoming messages are decompressed transparently. |
+| `with_compression` | `Compression::default()`, a 12-bit window | Accept a permessage-deflate (RFC 7692) offer and compress outgoing messages with the given window and effort, such as `Compression::new(12).with_effort(Effort::Fast)`; see [Compression](#compression). Compressed incoming messages are decompressed transparently. |
 | `without_compression` | | Decline every permessage-deflate offer. |
 
 When the application handles the HTTP upgrade itself, for example in an HTTP server framework, use `relay::Connection::upgraded()` instead, which returns the connection and an encoder that does not compress. To compress, pass the request's `Sec-WebSocket-Extensions` values to `relay::Connection::upgraded_with_extensions(offer, Compression::default())`, and send the value it returns as `Sec-WebSocket-Extensions` in the 101 response.
@@ -169,7 +169,7 @@ To end a connection, write `connection.close(1000, "")?` and keep reading until 
 | Setting | Default | Effect |
 | --- | --- | --- |
 | `with_limits` | 16 KiB of HTTP response headers, 1 MiB per incoming message | Longer response headers, counting any interim 1xx responses before them, fail the upgrade, and larger messages close the connection with 1009. With compression, the message limit applies to the decompressed size. |
-| `with_compression` | `Compression::default()`, a 12-bit window | Offer permessage-deflate with `client_max_window_bits` and, when the relay agrees, compress outgoing messages with the given window; see [Compression](#compression). Incoming messages are decompressed transparently. |
+| `with_compression` | `Compression::default()`, a 12-bit window | Offer permessage-deflate with `client_max_window_bits` and, when the relay agrees, compress outgoing messages with the given window and effort, such as `Compression::new(12).with_effort(Effort::Fast)`; see [Compression](#compression). Incoming messages are decompressed transparently. |
 | `without_compression` | | Offer no permessage-deflate. |
 
 When the application performs the HTTP upgrade itself, use `client::Connection::upgraded(seed)`, which returns the connection and an encoder that does not compress. Its `request()` is empty. To compress, offer `client::Connection::DEFLATE_OFFER` as `Sec-WebSocket-Extensions` in the request and pass the response's values to `client::Connection::upgraded_with_extensions(seed, Compression::default(), agreed)`.
@@ -178,15 +178,17 @@ When the application performs the HTTP upgrade itself, use `client::Connection::
 
 Both roles offer or accept permessage-deflate by default, with a 12-bit window. `with_compression(Compression::new(window_bits))` chooses another window, and `without_compression()` turns compression off. The peer must agree in the handshake; otherwise nothing is compressed. Compressed messages use context takeover: each refers to the earlier ones through a window of `2^window_bits` bytes, from 8 to 15, so a stream of similar messages, such as search results, gets much smaller frames.
 
-| `window_bits` | Window memory per connection | Frame bytes per text byte |
-| --- | --- | --- |
-| 10 | about 9 KiB | 45% |
-| 12 | about 37 KiB | 40% |
-| 15 | about 295 KiB | 40% |
+`with_compression(Compression::new(window_bits).with_effort(Effort::Fast))` trades frame size for speed. `Effort::Thorough`, the default, tries up to 32 earlier positions for each repeat. `Effort::Fast` tries one, found in a smaller hash table, so it also takes less memory. With context takeover a message then takes 65 to 80% of the time. The peer decompresses either the same way.
 
-The ratios are for the benchmark's stream of 2,000 `EVENT` messages, the events in `tests/data/events.jsonl` with random IDs and signatures. Compressing each message on its own gives 72% on the same stream. Other streams compress differently. The window costs memory on every connection, so a relay with many connections may choose a small one.
+| `window_bits` | Window memory per connection | Frame bytes per text byte | With `Effort::Fast` |
+| --- | --- | --- | --- |
+| 10 | 9 KiB | 45% | 48%, 6 KiB |
+| 12 | 36 KiB | 40% | 42%, 24 KiB |
+| 15 | 288 KiB | 40% | 40%, 192 KiB |
 
-Every message must go through the connection's one encoder, and every frame it returns must be written, in the order it returned them, because the peer decompresses each message with the ones before it. Ping, Pong and Close frames from the connection may be written in between. So a compressed broadcast is encoded once per connection. When the peer asks for no context takeover, the encoder compresses each message on its own instead.
+The ratios are for the benchmark's stream of 2,000 `EVENT` messages, the events in `tests/data/events.jsonl` with random IDs and signatures. Compressing each message on its own gives 72% on the same stream. On 3,000 Japanese kind-1 notes from public relays, not in the repository, the ratios at 10, 12 and 15 bits are 55%, 51% and 45%, and 61%, 53% and 47% with `Effort::Fast`; reproduce with `NOSTRWIRE_BENCH_EVENTS=<file>`. Window size matters more on varied traffic like this than on the benchmark's stream. The window costs memory on every connection, so a relay with many connections may choose a small one.
+
+Every message must go through the connection's one encoder, and every frame it returns must be written, in the order it returned them, because the peer decompresses each message with the ones before it. Pings from the encoder and Pong and Close frames from the connection may be written in between. So a compressed broadcast is encoded once per connection. When the peer asks for no context takeover, the encoder compresses each message on its own instead.
 
 ## Sign events
 
@@ -290,7 +292,7 @@ The message tests use events signed by an independent implementation. The signat
 
 ## Benchmarks
 
-Run `cargo bench --offline --bench relay_paths` to measure event verification, JSON parsing, relay message encoding, compression, and the relay receive path. The `relay/receive/*` results cover a whole `relay::Connection::receive` call on a masked client frame: WebSocket frame decoding plus parsing the client message. The sized items send a `REQ` whose `search` string pads it to that many bytes, and `deflate-event` sends compressed copies of one `EVENT` through the client's window. The `deflate/*/event-stream` items compress a stream of different `EVENT`s, one message per operation, each on its own (`alone`) or with context takeover at each window size. The `relay/frame-only/*` items send text that the JSON parser rejects at its first byte, so they measure frame decoding, unmasking and UTF-8 validation alone. Parsing the long string still dominates the sized `REQ` items, so look for framing regressions in the `frame-only` items. Each result is the median of five timed batches, in nanoseconds per operation. To compare revisions, use the same inputs, Rust toolchain, and build flags for both runs.
+Run `cargo bench --offline --bench relay_paths` to measure event verification, JSON parsing, relay message encoding, compression, and the relay receive path. The `relay/receive/*` results cover a whole `relay::Connection::receive` call on a masked client frame: WebSocket frame decoding plus parsing the client message. The sized items send a `REQ` whose `search` string pads it to that many bytes, and `deflate-event` sends compressed copies of one `EVENT` through the client's window. The `deflate/*/event-stream` items compress a stream of different `EVENT`s, one message per operation, each on its own (`alone`) or with context takeover at each window size, with `Effort::Thorough` and, in the `-fast` items, `Effort::Fast`. They also print the frame bytes per text byte over one pass of the stream. Set `NOSTRWIRE_BENCH_EVENTS` to a file with one event object or `["EVENT",{...}]` per line to compress those events instead. The `relay/frame-only/*` items send text that the JSON parser rejects at its first byte, so they measure frame decoding, unmasking and UTF-8 validation alone. Parsing the long string still dominates the sized `REQ` items, so look for framing regressions in the `frame-only` items. Each result is the median of five timed batches, in nanoseconds per operation. To compare revisions, use the same inputs, Rust toolchain, and build flags for both runs.
 
 ## Specifications
 

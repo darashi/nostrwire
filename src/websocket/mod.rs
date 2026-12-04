@@ -197,14 +197,33 @@ fn next_mask(seed: &[u8; 32]) -> [u8; 4] {
 /// permessage-deflate (RFC 7692) with context takeover: each message refers
 /// to earlier ones through a window of `2^window_bits` bytes, so a stream of
 /// similar messages, such as search results, gets much smaller frames. The
-/// window costs memory on every connection: about 9 KiB at 10 bits, 37 KiB
-/// at 12 and 295 KiB at 15. The default, used by both connections unless
-/// configured otherwise, has a 12-bit window. The peer must agree to
+/// window costs memory on every connection: 9 KiB at 10 bits, 36 KiB
+/// at 12 and 288 KiB at 15, or 6, 24 and 192 KiB with [`Effort::Fast`]. The
+/// default, used by both connections unless configured otherwise, has a
+/// 12-bit window and [`Effort::Thorough`]; [`Compression::with_effort`]
+/// trades frame size for speed. The peer must agree to
 /// compression in the handshake; otherwise nothing is compressed. When the
 /// peer asks for no context takeover, each message is compressed on its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Compression {
     window_bits: u8,
+    effort: Effort,
+}
+
+/// How hard [`Compression`] searches each message for repeats. The peer
+/// decompresses either the same way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Effort {
+    /// Try one earlier position for each repeat, found by a hash of four
+    /// bytes in a table a quarter the size from 10-bit windows up. With
+    /// context takeover a message takes 65 to 80% of the time, and frames
+    /// grow by up to 5% of the text, most with small windows.
+    Fast,
+    /// Try up to 32 earlier positions for each repeat, for the smallest
+    /// frames.
+    #[default]
+    Thorough,
 }
 
 impl Default for Compression {
@@ -214,8 +233,8 @@ impl Default for Compression {
 }
 
 impl Compression {
-    /// Compression with a window of `2^window_bits` bytes. Values outside 8
-    /// to 15 are clamped.
+    /// Thorough compression with a window of `2^window_bits` bytes. Values
+    /// outside 8 to 15 are clamped.
     pub const fn new(window_bits: u8) -> Self {
         let window_bits = if window_bits < 8 {
             8
@@ -224,12 +243,26 @@ impl Compression {
         } else {
             window_bits
         };
-        Self { window_bits }
+        Self {
+            window_bits,
+            effort: Effort::Thorough,
+        }
+    }
+
+    /// The same compression with `effort`.
+    pub const fn with_effort(self, effort: Effort) -> Self {
+        Self { effort, ..self }
     }
 
     /// The base-2 logarithm of the window size, from 8 to 15.
     pub const fn window_bits(self) -> u8 {
         self.window_bits
+    }
+
+    /// How hard each message is compressed. The default is
+    /// [`Effort::Thorough`].
+    pub const fn effort(self) -> Effort {
+        self.effort
     }
 }
 
@@ -289,7 +322,7 @@ enum Deflater {
     // Every message refers to the ones before it.
     Context(Box<deflate::Context>),
     // The peer forbade context takeover: each message stands alone.
-    EachMessage(u8),
+    EachMessage(u8, Effort),
 }
 
 // Encodes the text frames of one connection, in order. The public
@@ -310,7 +343,7 @@ impl fmt::Debug for Encoder {
                 &match self.deflater {
                     None => "none",
                     Some(Deflater::Context(_)) => "context takeover",
-                    Some(Deflater::EachMessage(_)) => "each message",
+                    Some(Deflater::EachMessage(..)) => "each message",
                 },
             )
             .finish()
@@ -340,8 +373,8 @@ impl Encoder {
             Some(Deflater::Context(context)) => self
                 .framer
                 .frame(0x40 | OPCODE_TEXT, &context.compress(text.as_bytes())),
-            Some(Deflater::EachMessage(bits)) if text.len() >= MIN_COMPRESSED_BYTES => {
-                let compressed = deflate::compress(text.as_bytes(), *bits);
+            Some(Deflater::EachMessage(bits, effort)) if text.len() >= MIN_COMPRESSED_BYTES => {
+                let compressed = deflate::compress(text.as_bytes(), *bits, *effort);
                 if compressed.len() < text.len() {
                     self.framer.frame(0x40 | OPCODE_TEXT, &compressed)
                 } else {
@@ -365,9 +398,9 @@ pub(crate) fn open(
     let deflater = deflate.zip(compression).map(|(d, c)| {
         let bits = c.window_bits.min(d.window_bits).max(8);
         if d.compress_keeps_window {
-            Deflater::Context(Box::new(deflate::Context::new(bits)))
+            Deflater::Context(Box::new(deflate::Context::new(bits, c.effort)))
         } else {
-            Deflater::EachMessage(bits)
+            Deflater::EachMessage(bits, c.effort)
         }
     });
     (Encoder { framer, deflater }, Session::new(framer, inflate))

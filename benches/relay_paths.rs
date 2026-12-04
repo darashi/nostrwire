@@ -1,5 +1,5 @@
 use nostrwire::relay::{Connection, Received};
-use nostrwire::websocket::Compression;
+use nostrwire::websocket::{Compression, Effort};
 use nostrwire::{ClientMessage, Event, RelayMessage, SubscriptionId, Tag, client};
 use std::hint::black_box;
 use std::time::{Duration, Instant};
@@ -213,7 +213,7 @@ fn deflate_streams(events: &[Event]) {
     let text_bytes: usize = stream.iter().map(String::len).sum();
     // A client that forbids context takeover gets each message compressed
     // on its own.
-    for (name, offer, window_bits) in [
+    let settings = [
         (
             "alone",
             "permessage-deflate; server_no_context_takeover",
@@ -222,8 +222,13 @@ fn deflate_streams(events: &[Event]) {
         ("context-10", client::Connection::DEFLATE_OFFER, 10),
         ("context-12", client::Connection::DEFLATE_OFFER, 12),
         ("context-15", client::Connection::DEFLATE_OFFER, 15),
-    ] {
-        let compression = Compression::new(window_bits);
+    ];
+    let efforts = [(Effort::Thorough, ""), (Effort::Fast, "-fast")];
+    for ((effort, suffix), (name, offer, window_bits)) in efforts
+        .into_iter()
+        .flat_map(|effort| settings.map(|setting| (effort, setting)))
+    {
+        let compression = Compression::new(window_bits).with_effort(effort);
         let encoder = || Connection::upgraded_with_extensions(offer, compression).1;
         let mut first_pass = encoder();
         let frame_bytes: usize = stream.iter().map(|text| first_pass.text(text).len()).sum();
@@ -231,7 +236,7 @@ fn deflate_streams(events: &[Event]) {
         let mut encoder = encoder();
         let mut messages = stream.iter().cycle();
         let ns = time(|| encoder.text(black_box(messages.next().unwrap())));
-        let name = format!("deflate/{name}/event-stream");
+        let name = format!("deflate/{name}{suffix}/event-stream");
         println!("{name:36} {ns:>11.1} ns/op {ratio:>6.1}% of text");
     }
 }
