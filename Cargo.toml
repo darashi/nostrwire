@@ -5,6 +5,9 @@ edition = "2024"
 rust-version = "1.88"
 description = "Sans-I/O Nostr wire protocol for relays and clients"
 license = "MIT"
+repository = "https://github.com/darashi/nostrwire"
+keywords = ["nostr", "websocket", "sans-io", "no-std", "relay"]
+categories = ["network-programming", "web-programming::websocket", "no-std"]
 
 [dependencies]
 
