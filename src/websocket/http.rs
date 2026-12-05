@@ -254,7 +254,8 @@ pub(crate) type Params<'a> = Vec<(String, Option<&'a str>)>;
 /// Split one `Sec-WebSocket-Extensions` element such as
 /// `permessage-deflate; server_max_window_bits="10"` into its name and
 /// parameters, with lowercase parameter names and unquoted values. None when
-/// a parameter repeats.
+/// a parameter repeats or there are more than the four that
+/// permessage-deflate defines, which also keeps the repeat check cheap.
 pub(crate) fn extension(element: &str) -> Option<(&str, Params<'_>)> {
     let mut parts = element
         .split(';')
@@ -262,6 +263,9 @@ pub(crate) fn extension(element: &str) -> Option<(&str, Params<'_>)> {
     let name = parts.next().unwrap_or_default();
     let mut params: Params = Vec::new();
     for part in parts {
+        if params.len() == 4 {
+            return None;
+        }
         let (param, value) = match part.split_once('=') {
             Some((param, value)) => {
                 let value = value.trim_matches([' ', '\t']);
