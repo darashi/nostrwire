@@ -67,7 +67,15 @@ pub(crate) fn accept(key: &str) -> String {
 /// the relay's response headers, together with any interim 1xx responses
 /// before them, exceed it. Either side fails with 1009 on a
 /// message larger than `max_message_bytes`, and so does a client on a NIP-11
-/// document larger than it.
+/// document larger than it. A relay answers a `REQ` or `COUNT` with more than
+/// `max_filters` filters with `CLOSED` and keeps the connection.
+///
+/// With these limits, decoding a message allocates at most about 25 times its
+/// size, plus room for `max_filters` filters, which a short message can still
+/// fill: about 300 KiB at the default, counting both blocks while their vector
+/// grows. These are the bytes requested from the allocator. One that rounds
+/// each block up to a power of two can use about 1.5 times as much, and
+/// fragmentation comes on top. Set a limit to `usize::MAX` to lift it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Limits {
@@ -79,6 +87,11 @@ pub struct Limits {
     /// Bytes of one incoming message after reassembly and decompression, or
     /// of the body of a NIP-11 document. The default is 1 MiB.
     pub max_message_bytes: usize,
+    /// Filters in one `REQ` or `COUNT`. Decoding stops at the first filter
+    /// past it, so an empty filter, a few bytes of text that decode to a
+    /// much larger [`Filter`](crate::Filter), cannot multiply a message many
+    /// times over. The default is 1000.
+    pub max_filters: usize,
 }
 
 impl Default for Limits {
@@ -86,6 +99,7 @@ impl Default for Limits {
         Self {
             max_header_bytes: 16 * 1024,
             max_message_bytes: 1024 * 1024,
+            max_filters: 1000,
         }
     }
 }

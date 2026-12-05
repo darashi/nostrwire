@@ -353,10 +353,14 @@ impl Connection {
                     self.state = State::Closed;
                 }
                 Some(match event {
-                    Event::Text(text) => match ClientMessage::parse(&text) {
-                        Ok(message) => Received::Message { message, text },
-                        Err(Rejection { error, reply }) => Received::Invalid { reply, error, text },
-                    },
+                    Event::Text(text) => {
+                        match ClientMessage::parse_with_limits(&text, &self.limits) {
+                            Ok(message) => Received::Message { message, text },
+                            Err(Rejection { error, reply }) => {
+                                Received::Invalid { reply, error, text }
+                            }
+                        }
+                    }
                     Event::Write(bytes) => Received::Write(bytes),
                     Event::Pong(payload) => Received::Pong(payload),
                     Event::WriteAndClose(bytes) => Received::WriteAndClose(bytes),

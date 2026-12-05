@@ -118,7 +118,7 @@ let connection = relay::Connection::default()
 
 | Setting | Default | Effect |
 | --- | --- | --- |
-| `with_limits` | 16 KiB of HTTP request headers, 1 MiB per incoming message | Larger requests get 400, and larger messages close the connection with 1009. With compression, the message limit applies to the decompressed size. |
+| `with_limits` | 16 KiB of HTTP request headers, 1 MiB per incoming message, 1000 filters per `REQ` or `COUNT` | Larger requests get 400, and larger messages close the connection with 1009. With compression, the message limit applies to the decompressed size. A request with more filters gets `CLOSED` and the connection stays open. Decoding a message requests at most about 25 times its size from the allocator, plus about 300 KiB for the filters; an allocator that rounds blocks up to powers of two can use about 1.5 times as much, and fragmentation comes on top. Choose `max_message_bytes` for your memory budget with that in mind. Set a limit to `usize::MAX` to lift it. |
 | `with_path` | `/` | Accept the upgrade and ordinary requests without a body at this path, ignoring any query. Other paths get 404. |
 | `with_any_path` | | Accept every path that starts with `/`. Route or reject by the `path` in `Opened` or `HttpRequest`. |
 | `with_compression` | `Compression::default()`, a 12-bit window | Accept a permessage-deflate (RFC 7692) offer and compress outgoing messages with the given window and effort, such as `Compression::new(12).with_effort(Effort::Fast)`; see [Compression](#compression). Compressed incoming messages are decompressed transparently. |

@@ -49,6 +49,9 @@ pub enum ParseError {
     /// unknown command or the wrong number of elements. The reason names the
     /// problem.
     Shape(&'static str),
+    /// A `REQ` or `COUNT` has more filters than
+    /// [`Limits::max_filters`](crate::websocket::Limits::max_filters).
+    TooManyFilters,
 }
 
 impl fmt::Display for ParseError {
@@ -68,6 +71,7 @@ impl fmt::Display for ParseError {
             }
             Self::NotAuthEvent => f.write_str("expected a kind 22242 authentication event"),
             Self::InvalidTagName => f.write_str("tag name is not one ASCII letter"),
+            Self::TooManyFilters => f.write_str("too many filters"),
         }
     }
 }

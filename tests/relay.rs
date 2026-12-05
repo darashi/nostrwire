@@ -161,3 +161,53 @@ fn signed_events_can_be_received_verified_and_sent() {
     // though its signature no longer fits either.
     assert_eq!(event.verify(), Err(VerifyError::IdMismatch));
 }
+
+#[test]
+fn requests_past_max_filters_are_closed_and_the_connection_stays_open() {
+    use nostrwire::relay::{Connection, Received};
+    use nostrwire::websocket::Limits;
+
+    let request = |n: usize| format!(r#"["REQ","s",{}]"#, vec!["{}"; n].join(","));
+    // The default allows 1000.
+    assert!(ClientMessage::parse(&request(1000)).is_ok());
+    let rejection = ClientMessage::parse(&request(1001)).unwrap_err();
+    assert_eq!(rejection.error, ParseError::TooManyFilters);
+    assert_eq!(
+        rejection.reply,
+        RelayMessage::closed(sid("s"), "invalid: too many filters")
+    );
+    let count = format!(r#"["COUNT","s",{}]"#, vec!["{}"; 1001].join(","));
+    assert!(matches!(
+        ClientMessage::parse(&count),
+        Err(Rejection {
+            error: ParseError::TooManyFilters,
+            reply: RelayMessage::Closed { .. }
+        })
+    ));
+    let mut unlimited = Limits::default();
+    unlimited.max_filters = usize::MAX;
+    assert!(ClientMessage::parse_with_limits(&request(5000), &unlimited).is_ok());
+
+    // A connection applies its own limits and goes on reading.
+    let mut limits = Limits::default();
+    limits.max_filters = 2;
+    let (connection, _) = Connection::upgraded();
+    let mut connection = connection.with_limits(limits);
+    let (_, mut encoder) = nostrwire::client::Connection::upgraded([1; 32]);
+    let frames = [encoder.text(&request(3)), encoder.text(&request(2))].concat();
+    let mut input = &frames[..];
+    let received: Vec<_> = std::iter::from_fn(|| connection.receive(&mut input)).collect();
+    let [
+        Received::Invalid { reply, error, .. },
+        Received::Message {
+            message: ClientMessage::Req { filters, .. },
+            ..
+        },
+    ] = &received[..]
+    else {
+        panic!("unexpected: {received:?}");
+    };
+    assert_eq!(*error, ParseError::TooManyFilters);
+    assert!(matches!(reply, RelayMessage::Closed { .. }));
+    assert_eq!(filters.len(), 2);
+}

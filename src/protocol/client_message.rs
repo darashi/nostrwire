@@ -5,6 +5,7 @@ use super::{
 use crate::crypto::write_hex;
 use crate::json::{self, Parser, quote};
 use crate::prelude::*;
+use crate::websocket::Limits;
 use crate::{ParseError, Rejection};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -220,7 +221,30 @@ impl ClientMessage {
     /// to check an event's signature. For [`Self::Auth`], also check freshness
     /// and the challenge and relay tags for this connection. A malformed
     /// message returns the [`ParseError`] together with the reply to send.
+    /// It applies the default [`Limits`]. [`relay::Connection`](crate::relay::Connection)
+    /// applies its own.
     pub fn parse(text: &str) -> Result<Self, Rejection> {
+        Self::parse_with_limits(text, &Limits::default())
+    }
+
+    /// [`ClientMessage::parse`] with `limits.max_filters` as the most filters
+    /// a `REQ` or `COUNT` may have. A message with more gets
+    /// [`ParseError::TooManyFilters`] and a `CLOSED` reply, and decoding
+    /// stops before the first filter past the limit.
+    ///
+    /// ```
+    /// use nostrwire::websocket::Limits;
+    /// use nostrwire::{ClientMessage, ParseError, RelayMessage};
+    ///
+    /// let mut limits = Limits::default();
+    /// limits.max_filters = 2;
+    /// let text = r#"["REQ","s",{},{},{}]"#;
+    /// let rejection = ClientMessage::parse_with_limits(text, &limits).unwrap_err();
+    /// assert_eq!(rejection.error, ParseError::TooManyFilters);
+    /// assert!(matches!(rejection.reply, RelayMessage::Closed { .. }));
+    /// assert!(ClientMessage::parse(text).is_ok());
+    /// ```
+    pub fn parse_with_limits(text: &str, limits: &Limits) -> Result<Self, Rejection> {
         // The first error is the one returned. Elements that the command
         // takes are read in order, and a value stays UNREAD only when the
         // message lacks its element, and then the shape is wrong.
@@ -240,7 +264,12 @@ impl ClientMessage {
                         event = Ok(Event::read(p, 1)?);
                     }
                     (1, Ok(_)) => subscription = Ok(read_subscription(p)?),
-                    (2.., Ok("REQ" | "COUNT")) => filters.push(Filter::read(p, 1)?),
+                    (2.., Ok("REQ" | "COUNT")) => {
+                        if filters.len() == limits.max_filters {
+                            return Err(ParseError::TooManyFilters);
+                        }
+                        filters.push(Filter::read(p, 1)?);
+                    }
                     (2, Ok("NEG-OPEN")) => filter = Ok(Filter::read(p, 1)?),
                     (3, Ok("NEG-OPEN")) | (2, Ok("NEG-MSG")) => message = Ok(read_negentropy(p)?),
                     _ => p.skip_value(1)?,
