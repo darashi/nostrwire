@@ -197,6 +197,36 @@ impl fmt::Display for InvalidSignature {
 
 impl core::error::Error for InvalidSignature {}
 
+/// Why [`Event::verify`] rejected an event. The text follows the `invalid: `
+/// prefix of a NIP-01 `OK` message.
+///
+/// ```
+/// use nostrwire::{RelayMessage, VerifyError};
+///
+/// let error = VerifyError::IdMismatch;
+/// let reply = RelayMessage::ok([0; 32], false, format!("invalid: {error}"));
+/// assert!(reply.to_json().ends_with(r#"false,"invalid: event ID does not match its content"]"#));
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VerifyError {
+    /// The ID is not the hash of the event's content. The sender may
+    /// serialize events differently, so its IDs differ from these.
+    IdMismatch,
+    /// The signature is not valid for the ID and public key.
+    BadSignature,
+}
+
+impl fmt::Display for VerifyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::IdMismatch => "event ID does not match its content",
+            Self::BadSignature => "signature is not valid for the ID and public key",
+        })
+    }
+}
+
+impl core::error::Error for VerifyError {}
+
 /// A NIP-42 authentication event: an [`Event`] of kind 22242.
 ///
 /// [`ClientMessage::Auth`](crate::ClientMessage::Auth) carries one, so every
@@ -490,9 +520,15 @@ impl Event {
     }
 
     /// Check that the ID matches the content and the signature is valid for
-    /// the ID and public key.
-    pub fn verify(&self) -> bool {
-        self.computed_id() == self.id && verify(&self.pubkey, &self.id, &self.sig)
+    /// the ID and public key, in that order, and say which failed.
+    pub fn verify(&self) -> Result<(), VerifyError> {
+        if self.computed_id() != self.id {
+            return Err(VerifyError::IdMismatch);
+        }
+        if !verify(&self.pubkey, &self.id, &self.sig) {
+            return Err(VerifyError::BadSignature);
+        }
+        Ok(())
     }
 
     /// Encode the event as a NIP-01 JSON object.

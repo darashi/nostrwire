@@ -518,7 +518,7 @@ fn unsigned_members_and_padding_do_not_reach_the_stored_form() {
     let Ok(ClientMessage::Event(parsed)) = ClientMessage::parse(&padded) else {
         panic!("expected the padded event to parse");
     };
-    assert!(parsed.verify());
+    assert_eq!(parsed.verify(), Ok(()));
     assert_eq!(parsed.to_json(), canonical);
 }
 

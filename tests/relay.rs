@@ -1,4 +1,6 @@
-use nostrwire::{ClientMessage, Event, ParseError, Rejection, RelayMessage, SubscriptionId};
+use nostrwire::{
+    ClientMessage, Event, ParseError, Rejection, RelayMessage, SubscriptionId, VerifyError,
+};
 
 fn sid(id: &str) -> SubscriptionId {
     SubscriptionId::new(id).unwrap()
@@ -120,7 +122,7 @@ fn event_json_round_trip() {
     let json = original.to_json();
     let decoded = Event::from_json(&json).unwrap();
     assert_eq!(decoded, original);
-    assert!(decoded.verify());
+    assert_eq!(decoded.verify(), Ok(()));
     for malformed in [
         "",
         "[]",
@@ -139,7 +141,7 @@ fn signed_events_can_be_received_verified_and_sent() {
         let ClientMessage::Event(event) = ClientMessage::parse(line).unwrap() else {
             panic!("expected EVENT");
         };
-        assert!(event.verify());
+        assert_eq!(event.verify(), Ok(()));
         let reply = RelayMessage::Event {
             subscription: sid("notes"),
             event: event.clone().into(),
@@ -152,8 +154,10 @@ fn signed_events_can_be_received_verified_and_sent() {
 
     let mut event = event(0);
     event.sig[0] ^= 1;
-    assert!(!event.verify());
+    assert_eq!(event.verify(), Err(VerifyError::BadSignature));
     event.sig[0] ^= 1;
     event.content.push('x');
-    assert!(!event.verify());
+    // The ID is checked first, so a changed event reports the mismatch even
+    // though its signature no longer fits either.
+    assert_eq!(event.verify(), Err(VerifyError::IdMismatch));
 }

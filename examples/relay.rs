@@ -102,11 +102,11 @@ impl Relay {
 fn handle_message(relay: &Mutex<Relay>, id: usize, message: ClientMessage) {
     // Verify before locking the shared relay.
     if let ClientMessage::Event(event) = &message
-        && !event.verify()
+        && let Err(error) = event.verify()
     {
         relay.lock().unwrap().reply(
             id,
-            RelayMessage::ok(event.id, false, "invalid: event ID or signature mismatch"),
+            RelayMessage::ok(event.id, false, format!("invalid: {error}")),
         );
         return;
     }

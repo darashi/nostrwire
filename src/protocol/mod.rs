@@ -7,7 +7,9 @@ mod relay_message;
 mod subscription;
 
 pub use client_message::ClientMessage;
-pub use event::{AuthEvent, Event, InvalidSignature, KindClass, NotAuthEvent, Tag, UnsignedEvent};
+pub use event::{
+    AuthEvent, Event, InvalidSignature, KindClass, NotAuthEvent, Tag, UnsignedEvent, VerifyError,
+};
 pub use filter::{Filter, Filters, TagName};
 pub use information::{Fee, Fees, Limitation, RawJson, RelayInformation};
 pub use relay_message::RelayMessage;

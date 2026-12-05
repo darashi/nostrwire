@@ -128,7 +128,7 @@ fn main() {
         .collect();
     let mut signed = events.iter().cycle();
     measure("event/verify/signed", || {
-        assert!(black_box(signed.next().unwrap()).verify());
+        assert_eq!(black_box(signed.next().unwrap()).verify(), Ok(()));
     });
     event_paths("short", events[0].clone());
     let mut long = events[0].clone();
