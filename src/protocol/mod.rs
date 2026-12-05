@@ -1,9 +1,11 @@
 use crate::prelude::*;
 mod client_message;
+mod information;
 mod relay_message;
 mod subscription;
 
 pub use client_message::ClientMessage;
+pub use information::{Fee, Fees, Limitation, RawJson, RelayInformation};
 pub use relay_message::RelayMessage;
 pub use subscription::SubscriptionId;
 

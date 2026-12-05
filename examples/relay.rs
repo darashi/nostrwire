@@ -2,9 +2,11 @@
 #[path = "relay/store.rs"]
 mod store;
 
-use nostrwire::relay::Encoder;
-use nostrwire::relay::{Connection, Received};
-use nostrwire::{ClientMessage, Event, Filters, RelayMessage, SubscriptionId};
+use nostrwire::relay::{
+    Connection, Encoder, Received, information_response, is_information_request,
+};
+use nostrwire::websocket::Limits;
+use nostrwire::{ClientMessage, Event, Filters, RelayInformation, RelayMessage, SubscriptionId};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -174,6 +176,21 @@ fn writer(mut socket: TcpStream) -> SyncSender<Outgoing> {
     outbox
 }
 
+// The NIP-11 document for clients that ask for it over HTTP. It lists the
+// NIPs this relay answers, so not 42 or 77, which it declines.
+fn information() -> RelayInformation {
+    let mut information = RelayInformation::default();
+    information.name = Some("nostrwire example".into());
+    information.description =
+        Some("An open relay that keeps events in memory until it exits.".into());
+    information.supported_nips = [1, 11, 45, 50].into();
+    information.version = Some(env!("CARGO_PKG_VERSION").into());
+    let limits = Limits::default();
+    information.limitation.max_message_length = u64::try_from(limits.max_message_bytes).ok();
+    information.limitation.max_subid_length = Some(64);
+    information
+}
+
 fn serve(socket: &mut TcpStream, relay: &Mutex<Relay>, id: usize) -> io::Result<Option<Vec<u8>>> {
     let mut connection = Connection::default();
     let mut buffer = [0; 8192];
@@ -202,8 +219,18 @@ fn serve(socket: &mut TcpStream, relay: &Mutex<Relay>, id: usize) -> io::Result<
                     return Ok(Some(bytes));
                 }
                 Received::HttpRequest {
-                    default_response, ..
-                } => return Ok(Some(default_response.into())),
+                    method,
+                    headers,
+                    default_response,
+                    ..
+                } => {
+                    let response = if is_information_request(&method, &headers) {
+                        information_response(&method, &information())
+                    } else {
+                        default_response.to_vec()
+                    };
+                    return Ok(Some(response));
+                }
                 _ => return Ok(None),
             }
         }

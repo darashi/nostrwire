@@ -520,6 +520,14 @@ impl<'a> Parser<'a> {
         }
     }
 
+    // A value, as value reads it, and its text as written.
+    fn value_and_text(&mut self, depth: u8) -> Result<(Value<'a>, &'a str)> {
+        self.space();
+        let start = self.rest;
+        let value = self.value(depth)?;
+        Ok((value, &start[..start.len() - self.rest.len()]))
+    }
+
     pub(crate) fn value(&mut self, depth: u8) -> Result<Value<'a>> {
         if depth > 32 {
             return Err(ParseError::Json("JSON nesting limit exceeded"));
@@ -559,6 +567,34 @@ pub(crate) fn parse(input: &str) -> Result<Value<'_>> {
     let value = parser.value(0)?;
     parser.end()?;
     Ok(value)
+}
+
+/// Object members by name, each value with its text as written.
+pub(crate) type Members<'a> = BTreeMap<Cow<'a, str>, (Value<'a>, &'a str)>;
+
+/// The members of a top-level JSON object, for callers that keep some of them
+/// as text. It accepts and rejects what [`parse`] does for an object.
+pub(crate) fn members(input: &str) -> Result<Members<'_>> {
+    let mut parser = Parser::new(input);
+    let mut members = BTreeMap::new();
+    parser.space();
+    parser.object(Parser::string, |p, name| {
+        if members.insert(name, p.value_and_text(1)?).is_some() {
+            return Err(ParseError::Json("duplicate object key"));
+        }
+        Ok(())
+    })?;
+    parser.end()?;
+    Ok(members)
+}
+
+/// One JSON value without surrounding whitespace, checked as the value of a
+/// member that [`members`] reads, so nested one level deeper than alone.
+pub(crate) fn member_text(input: &str) -> Result<&str> {
+    let mut parser = Parser::new(input);
+    let (_, text) = parser.value_and_text(1)?;
+    parser.end()?;
+    Ok(text)
 }
 
 #[cfg(test)]

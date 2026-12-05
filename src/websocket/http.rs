@@ -1,4 +1,4 @@
-//! HTTP/1.1 handshake pieces shared by the relay request and the client response.
+//! HTTP/1.1 pieces shared by the relay request and the client response.
 
 use crate::prelude::*;
 
@@ -28,6 +28,29 @@ pub(crate) fn read_head(
             if buffer.ends_with(b"\r\n\r\n") {
                 return Some(Ok(core::mem::take(buffer)));
             }
+        }
+        if buffer.len() >= max {
+            return Some(Err(HeadError::TooLong));
+        }
+    }
+    None
+}
+
+/// Read one line through its CRLF as [`read_head`] reads a head, such as a
+/// chunk-size line of a chunked body.
+pub(crate) fn read_line(
+    buffer: &mut Vec<u8>,
+    input: &mut &[u8],
+    max: usize,
+) -> Option<Result<Vec<u8>, HeadError>> {
+    while let Some((&byte, rest)) = input.split_first() {
+        *input = rest;
+        buffer.push(byte);
+        if byte == b'\n' {
+            if !buffer.ends_with(b"\r\n") {
+                return Some(Err(HeadError::Malformed));
+            }
+            return Some(Ok(core::mem::take(buffer)));
         }
         if buffer.len() >= max {
             return Some(Err(HeadError::TooLong));
@@ -152,6 +175,48 @@ pub(crate) fn has_token(value: &str, token: &str) -> bool {
         .any(|part| part.trim_matches([' ', '\t']).eq_ignore_ascii_case(token))
 }
 
+/// Whether an `Accept` header value lists `media_type`, ignoring case and
+/// parameters, unless its weight is zero (RFC 9110 section 12.5.1). A range
+/// such as `*/*` does not count. A comma or semicolon inside a quoted
+/// parameter value separates nothing.
+pub(crate) fn accepts(value: &str, media_type: &str) -> bool {
+    fn trim(text: &str) -> &str {
+        text.trim_matches([' ', '\t'])
+    }
+    split_unquoted(value, b',').into_iter().any(|range| {
+        let mut parts = split_unquoted(range, b';').into_iter().map(trim);
+        parts
+            .next()
+            .is_some_and(|name| name.eq_ignore_ascii_case(media_type))
+            && !parts.any(|param| {
+                param.split_once('=').is_some_and(|(name, weight)| {
+                    trim(name).eq_ignore_ascii_case("q") && trim(weight).parse::<f64>() == Ok(0.0)
+                })
+            })
+    })
+}
+
+// Split `text` at each `separator` outside a quoted-string, in which a
+// backslash escapes the next byte (RFC 9110 section 5.6.4).
+fn split_unquoted(text: &str, separator: u8) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let (mut start, mut quoted, mut escaped) = (0, false, false);
+    for (i, byte) in text.bytes().enumerate() {
+        match byte {
+            _ if escaped => escaped = false,
+            b'\\' if quoted => escaped = true,
+            b'"' => quoted = !quoted,
+            _ if byte == separator && !quoted => {
+                parts.push(&text[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&text[start..]);
+    parts
+}
+
 /// The permessage-deflate parameters agreed for one connection, from the
 /// point of view of this side.
 pub(crate) struct Deflate {
@@ -169,6 +234,9 @@ pub(crate) struct Deflate {
 }
 
 pub(crate) const PERMESSAGE_DEFLATE: &str = "permessage-deflate";
+
+/// The media type of a NIP-11 document.
+pub(crate) const NOSTR_JSON: &str = "application/nostr+json";
 
 /// A `*_max_window_bits` value from 8 to 15: ASCII digits without a sign or
 /// leading zeros (RFC 7692 section 7.1.2).

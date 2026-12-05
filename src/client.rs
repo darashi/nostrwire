@@ -1,5 +1,6 @@
 //! The client side: send the HTTP upgrade request to a relay, decode
-//! [`RelayMessage`]s and encode [`ClientMessage`]s.
+//! [`RelayMessage`]s and encode [`ClientMessage`]s, or fetch the relay's
+//! NIP-11 information document with [`Connection::information_request`].
 //!
 //! A client masks every frame it sends (RFC 6455 section 5.3), and masks must
 //! be unpredictable. The caller supplies a 32-byte secret `seed` per
@@ -25,10 +26,11 @@
 use crate::crypto::sha256;
 use crate::prelude::*;
 use crate::websocket::http::{
-    self, AuthorityError, Deflate, HeadError, PERMESSAGE_DEFLATE, has_token, window_bits,
+    self, AuthorityError, Deflate, HeadError, Headers, NOSTR_JSON, PERMESSAGE_DEFLATE, has_token,
+    window_bits,
 };
 use crate::websocket::{self, Compression, Event, Framer, Limits, ProtocolError, Session};
-use crate::{ClientMessage, ParseError, RelayMessage};
+use crate::{ClientMessage, ParseError, RelayInformation, RelayMessage};
 use core::fmt;
 
 /// Why [`Connection::new`] rejected a URL.
@@ -57,10 +59,17 @@ pub enum Received {
         text: String,
     },
     /// A malformed or unknown relay message. The connection stays open.
+    ///
+    /// For [`Connection::information_request`], the body of the 200
+    /// response, which is not one JSON object, such as an HTML page, an
+    /// object with a repeated member name, one nested too deep or one with an
+    /// escaped surrogate without its pair. Close the
+    /// socket.
     Invalid {
         /// What is wrong with the message.
         error: ParseError,
-        /// The message as received.
+        /// The message as received. Body bytes that are not UTF-8 become
+        /// U+FFFD.
         text: String,
     },
     /// The relay accepted the upgrade. From now on, encode outgoing messages
@@ -73,11 +82,23 @@ pub enum Received {
         encoder: Encoder,
     },
     /// The relay answered the upgrade with a final HTTP status other than
-    /// 101, such as 404 or a redirect. Close the socket. Interim 1xx
-    /// responses before the final one are skipped.
+    /// 101, or the request of [`Connection::information_request`] with one
+    /// other than 200, such as 404 or a redirect. Close the socket. Interim
+    /// 1xx responses before the final one are skipped.
     Refused {
         /// The HTTP status code.
         status: u16,
+        /// Lowercase header names and their values in response order. Value
+        /// bytes that are not UTF-8, which HTTP allows, become U+FFFD.
+        headers: Vec<(String, String)>,
+    },
+    /// The relay's NIP-11 document, the answer to the request of
+    /// [`Connection::information_request`]. Close the socket.
+    Information {
+        /// The document, parsed as leniently as
+        /// [`RelayInformation::from_json`] parses. It is boxed, so the large
+        /// document does not enlarge every other result.
+        information: Box<RelayInformation>,
         /// Lowercase header names and their values in response order. Value
         /// bytes that are not UTF-8, which HTTP allows, become U+FFFD.
         headers: Vec<(String, String)>,
@@ -95,7 +116,8 @@ pub enum Received {
     /// [`Received::WriteAndClose`]. The bytes are empty
     /// when a Close was already sent with [`Connection::close`]. When the
     /// upgrade response itself is invalid, `bytes` is empty and the code is
-    /// 1002.
+    /// 1002, and so for a NIP-11 response that is invalid or that EOF cuts
+    /// short. A NIP-11 body larger than `max_message_bytes` fails with 1009.
     Failed {
         /// The violation.
         error: ProtocolError,
@@ -164,6 +186,19 @@ impl Encoder {
     }
 }
 
+// What the connection sends first, for the URL it was made from.
+enum Request {
+    // The WebSocket upgrade, whose key and masks come from `seed`, offering
+    // `compression` when present.
+    Upgrade {
+        target: Target,
+        seed: [u8; 32],
+        compression: Option<Compression>,
+    },
+    // The NIP-11 request for the relay information document.
+    Information(Target),
+}
+
 struct Target {
     // The URL authority, sent as the Host header.
     authority: String,
@@ -223,6 +258,8 @@ enum State {
     // The partial response head, and the bytes of the interim 1xx heads
     // already skipped, which count toward `max_header_bytes`.
     Handshake { buffer: Vec<u8>, interim: usize },
+    // The body of the 200 response to a NIP-11 request.
+    Document(Document),
     Open(Session),
     Closed,
 }
@@ -232,13 +269,14 @@ enum State {
 /// then pass the bytes read from the socket to [`Connection::receive`].
 /// It offers compression with the default [`Compression`]. Configure it
 /// before supplying any input. The caller owns the socket, performs all I/O
-/// and handles TLS for `wss://` URLs.
+/// and handles TLS for `wss://` URLs. A connection from
+/// [`Connection::information_request`] reads the relay's NIP-11 document
+/// instead of upgrading.
 pub struct Connection {
     state: State,
     limits: Limits,
-    compression: Option<Compression>,
-    seed: [u8; 32],
-    target: Option<Target>,
+    // None after an upgrade performed by the host.
+    request: Option<Request>,
 }
 
 impl Connection {
@@ -254,9 +292,54 @@ impl Connection {
                 interim: 0,
             },
             limits: Limits::default(),
-            compression: Some(Compression::default()),
-            seed,
-            target: Some(parse_url(url)?),
+            request: Some(Request::Upgrade {
+                target: parse_url(url)?,
+                seed,
+                compression: Some(Compression::default()),
+            }),
+        })
+    }
+
+    /// Prepare the NIP-11 request for the information document of the relay
+    /// at a `ws://` or `wss://` URL: a `GET` of the same host, port, path and
+    /// query with `Accept: application/nostr+json` and `Connection: close`,
+    /// which [`relay::is_information_request`](crate::relay::is_information_request)
+    /// accepts. It needs no seed, because nothing is masked. Write
+    /// [`Connection::request`] to [`Connection::address`], pass the response
+    /// to [`Connection::receive`], and call [`Connection::receive_eof`] when
+    /// the relay closes the socket, because a body without a length ends
+    /// there. One result arrives: [`Received::Information`], `Invalid`,
+    /// `Refused` or `Failed`.
+    ///
+    /// The body may have a `Content-Length`, use the chunked transfer coding,
+    /// whose extensions and trailers are ignored, or end at EOF. It must fit
+    /// in `max_message_bytes`, and each chunk-size line and the trailer
+    /// section in `max_header_bytes`. nostrwire decodes no content coding, so
+    /// a `Content-Encoding` other than `identity` fails. The
+    /// `Content-Type` is not checked, because relays also serve the document
+    /// as `application/json`.
+    ///
+    /// ```
+    /// use nostrwire::client::{Connection, Received};
+    ///
+    /// let mut connection = Connection::information_request("wss://relay.example/").unwrap();
+    /// assert_eq!(connection.address(), Some(("relay.example", 443)));
+    /// assert!(connection.request().starts_with(b"GET / HTTP/1.1\r\nHost: relay.example\r\n"));
+    /// let response = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"name\":\"x\"}";
+    /// assert_eq!(connection.receive(&mut &response[..]), None);
+    /// let Some(Received::Information { information, .. }) = connection.receive_eof() else {
+    ///     panic!("expected the document");
+    /// };
+    /// assert_eq!(information.name.as_deref(), Some("x"));
+    /// ```
+    pub fn information_request(url: &str) -> Result<Self, InvalidUrl> {
+        Ok(Self {
+            state: State::Handshake {
+                buffer: Vec::new(),
+                interim: 0,
+            },
+            limits: Limits::default(),
+            request: Some(Request::Information(parse_url(url)?)),
         })
     }
 
@@ -307,9 +390,7 @@ impl Connection {
         let connection = Self {
             state: State::Open(session),
             limits: Limits::default(),
-            compression,
-            seed,
-            target: None,
+            request: None,
         };
         (connection, Encoder(encoder))
     }
@@ -324,36 +405,51 @@ impl Connection {
     /// are decompressed transparently, and `max_message_bytes` applies to the
     /// decompressed size.
     pub fn with_compression(self, compression: Compression) -> Self {
-        Self {
-            compression: Some(compression),
-            ..self
-        }
+        self.offering(Some(compression))
     }
 
     /// Offer no permessage-deflate, so no message is compressed.
     pub fn without_compression(self) -> Self {
-        Self {
-            compression: None,
-            ..self
+        self.offering(None)
+    }
+
+    // Only an upgrade request offers compression.
+    fn offering(mut self, offer: Option<Compression>) -> Self {
+        if let Some(Request::Upgrade { compression, .. }) = &mut self.request {
+            *compression = offer;
         }
+        self
     }
 
     /// The host and port to connect to, with IPv6 brackets removed, so the
     /// pair can be passed to `TcpStream::connect`. The port defaults to 80
     /// for `ws://` and 443 for `wss://`. None for [`Connection::upgraded`].
     pub fn address(&self) -> Option<(&str, u16)> {
-        self.target
-            .as_ref()
-            .map(|target| (target.host.as_str(), target.port))
+        let (Request::Upgrade { target, .. } | Request::Information(target)) =
+            self.request.as_ref()?;
+        Some((target.host.as_str(), target.port))
     }
 
-    /// The HTTP upgrade request to write before anything else. Every call
+    /// The HTTP request to write before anything else: the upgrade, or the
+    /// NIP-11 request for [`Connection::information_request`]. Every call
     /// returns the same bytes. Empty for [`Connection::upgraded`].
     pub fn request(&self) -> Vec<u8> {
-        let Some(target) = &self.target else {
-            return Vec::new();
+        let (target, seed, compression) = match &self.request {
+            None => return Vec::new(),
+            Some(Request::Information(target)) => {
+                return format!(
+                    "GET {} HTTP/1.1\r\nHost: {}\r\nAccept: {NOSTR_JSON}\r\nConnection: close\r\n\r\n",
+                    target.resource, target.authority
+                )
+                .into_bytes();
+            }
+            Some(Request::Upgrade {
+                target,
+                seed,
+                compression,
+            }) => (target, seed, compression),
         };
-        let extensions = if self.compression.is_some() {
+        let extensions = if compression.is_some() {
             format!("Sec-WebSocket-Extensions: {}\r\n", Self::DEFLATE_OFFER)
         } else {
             String::new()
@@ -362,15 +458,9 @@ impl Connection {
             "GET {} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\n{extensions}\r\n",
             target.resource,
             target.authority,
-            self.key()
+            key(seed)
         )
         .into_bytes()
-    }
-
-    fn key(&self) -> String {
-        let mut input = self.seed.to_vec();
-        input.extend_from_slice(b"Sec-WebSocket-Key");
-        websocket::base64(&sha256(&input)[..16])
     }
 
     /// Consume input in wire order and return at most one result. Call with
@@ -379,6 +469,18 @@ impl Connection {
     pub fn receive(&mut self, input: &mut &[u8]) -> Option<Received> {
         match &mut self.state {
             State::Handshake { .. } => self.handshake(input),
+            State::Document(document) => {
+                let received = match document.read(input, self.limits) {
+                    Ok(false) => return None,
+                    Ok(true) => document.finish(),
+                    Err(error) => Received::Failed {
+                        error,
+                        bytes: Vec::new(),
+                    },
+                };
+                self.state = State::Closed;
+                Some(received)
+            }
             State::Open(session) => {
                 let event = session.receive(input, self.limits.max_message_bytes)?;
                 if event.ends() {
@@ -404,7 +506,6 @@ impl Connection {
     // Read response heads, skipping interim 1xx responses (RFC 9110 section
     // 15.2), until the final one.
     fn handshake(&mut self, input: &mut &[u8]) -> Option<Received> {
-        let key = self.key();
         let State::Handshake { buffer, interim } = &mut self.state else {
             unreachable!("called during the handshake");
         };
@@ -412,7 +513,13 @@ impl Connection {
             let max = self.limits.max_header_bytes.saturating_sub(*interim);
             let (response, len) = match http::read_head(buffer, input, max)? {
                 Ok(head) => (
-                    response(&head, &key, self.compression.is_some()),
+                    match &self.request {
+                        Some(Request::Upgrade {
+                            seed, compression, ..
+                        }) => response(&head, seed, *compression),
+                        Some(Request::Information(_)) => information(&head, self.limits),
+                        None => unreachable!("a connection upgraded by the host starts open"),
+                    },
                     head.len(),
                 ),
                 Err(HeadError::TooLong) => (Err(fail("response headers too long")), 0),
@@ -423,14 +530,17 @@ impl Connection {
                     *interim += len;
                     continue;
                 }
-                Ok(Response::Opened(headers, deflate)) => {
-                    let (encoder, session) =
-                        websocket::open(Framer::client(self.seed), deflate, self.compression);
+                Ok(Response::Opened(headers, encoder, session)) => {
                     self.state = State::Open(session);
                     Received::Opened {
                         headers,
                         encoder: Encoder(encoder),
                     }
+                }
+                Ok(Response::Document(document)) => {
+                    // The body may follow the head in the same read.
+                    self.state = State::Document(document);
+                    return self.receive(input);
                 }
                 Ok(Response::Refused(status, headers)) => {
                     self.state = State::Closed;
@@ -448,6 +558,24 @@ impl Connection {
         }
     }
 
+    /// Finish the input stream when the relay closes the socket. A NIP-11
+    /// body without a length ends here, so this returns
+    /// [`Received::Information`] or `Invalid` for it. It returns `Failed`
+    /// when EOF cuts a response short, and None otherwise.
+    pub fn receive_eof(&mut self) -> Option<Received> {
+        let error = match core::mem::replace(&mut self.state, State::Closed) {
+            State::Document(mut document) if matches!(document.framing, Framing::Close) => {
+                return Some(document.finish());
+            }
+            State::Handshake { .. } | State::Document(_) => fail("incomplete HTTP response"),
+            State::Open(_) | State::Closed => return None,
+        };
+        Some(Received::Failed {
+            error,
+            bytes: Vec::new(),
+        })
+    }
+
     /// Encode a Close frame to end the connection, such as 1000 with an empty
     /// reason. Write it, then keep reading: the relay's reply arrives as
     /// [`Received::WriteAndClose`] with no bytes. Encode no more messages
@@ -463,18 +591,30 @@ impl Connection {
     }
 }
 
+// The Sec-WebSocket-Key of the upgrade masked with `seed`.
+fn key(seed: &[u8; 32]) -> String {
+    let mut input = seed.to_vec();
+    input.extend_from_slice(b"Sec-WebSocket-Key");
+    websocket::base64(&sha256(&input)[..16])
+}
+
 fn fail(reason: &'static str) -> ProtocolError {
     ProtocolError::new(1002, reason)
 }
 
 enum Response {
-    Opened(Vec<(String, String)>, Option<Deflate>),
+    Opened(Headers, websocket::Encoder, Session),
+    // A 200 response to a NIP-11 request, before its body.
+    Document(Document),
     Refused(u16, Vec<(String, String)>),
     // A 1xx response other than 101, which precedes the final one.
     Interim,
 }
 
-fn response(head: &[u8], key: &str, offered_deflate: bool) -> Result<Response, ProtocolError> {
+// The status code of a response head, from 100 to 599, and its header
+// fields. The version is HTTP/1.1, or HTTP/1.0 for a status other than 101,
+// because HTTP/1.0 has no upgrade.
+fn status(head: &[u8]) -> Result<(u16, Headers), ProtocolError> {
     let malformed = || fail("malformed HTTP response");
     let (first, headers) = http::split_head(head).ok_or_else(malformed)?;
     // The reason phrase may contain obs-text. Only the version and the
@@ -487,15 +627,21 @@ fn response(head: &[u8], key: &str, offered_deflate: bool) -> Result<Response, P
         .filter(|_| rest.len() == 3 || rest.as_bytes()[3] == b' ')
         .and_then(|code| code.parse().ok())
         .filter(|status| (100..=599).contains(status))
-        .filter(|_| matches!(version, "HTTP/1.1" | "HTTP/1.0"))
+        .filter(|&status| version == "HTTP/1.1" || version == "HTTP/1.0" && status != 101)
         .ok_or_else(malformed)?;
+    Ok((status, headers))
+}
+
+fn response(
+    head: &[u8],
+    seed: &[u8; 32],
+    compression: Option<Compression>,
+) -> Result<Response, ProtocolError> {
+    let (status, headers) = status(head)?;
     match status {
         101 => {}
         100..=199 => return Ok(Response::Interim),
         _ => return Ok(Response::Refused(status, headers)),
-    }
-    if version != "HTTP/1.1" {
-        return Err(malformed());
     }
     let values = |name: &'static str| {
         headers
@@ -509,7 +655,7 @@ fn response(head: &[u8], key: &str, offered_deflate: bool) -> Result<Response, P
     if !values("connection").any(|value| has_token(value, "upgrade")) {
         return Err(fail("missing Connection: upgrade"));
     }
-    let expected = websocket::accept(key);
+    let expected = websocket::accept(&key(seed));
     if values("sec-websocket-accept").ne([expected.as_str()]) {
         return Err(fail("invalid Sec-WebSocket-Accept"));
     }
@@ -517,8 +663,194 @@ fn response(head: &[u8], key: &str, offered_deflate: bool) -> Result<Response, P
         return Err(fail("unexpected Sec-WebSocket-Protocol"));
     }
     let elements = values("sec-websocket-extensions").flat_map(|value| value.split(','));
-    let deflate = extensions(elements, offered_deflate)?;
-    Ok(Response::Opened(headers, deflate))
+    let deflate = extensions(elements, compression.is_some())?;
+    let (encoder, session) = websocket::open(Framer::client(*seed), deflate, compression);
+    Ok(Response::Opened(headers, encoder, session))
+}
+
+// The final head of the response to a NIP-11 request, with the framing of a
+// 200 response's body (RFC 9112 section 6.3).
+fn information(head: &[u8], limits: Limits) -> Result<Response, ProtocolError> {
+    let (status, headers) = status(head)?;
+    match status {
+        200 => {}
+        // A 101 ends HTTP on the connection, so it is final here too.
+        100 | 102..=199 => return Ok(Response::Interim),
+        _ => return Ok(Response::Refused(status, headers)),
+    }
+    let elements = |name: &'static str| {
+        headers
+            .iter()
+            .filter(move |(header, _)| header == name)
+            .flat_map(|(_, value)| value.split(','))
+            .map(|element| element.trim_matches([' ', '\t']))
+    };
+    if elements("content-encoding")
+        .any(|coding| !coding.is_empty() && !coding.eq_ignore_ascii_case("identity"))
+    {
+        return Err(fail("unsupported Content-Encoding"));
+    }
+    let codings: Vec<_> = elements("transfer-encoding")
+        .filter(|coding| !coding.is_empty())
+        .collect();
+    let lengths: Vec<_> = elements("content-length").collect();
+    // Transfer-Encoding overrides Content-Length, and a response with
+    // neither ends when the relay closes the connection.
+    let framing = match (&codings[..], lengths.split_first()) {
+        ([coding], _) if coding.eq_ignore_ascii_case("chunked") => {
+            Framing::Chunked(Chunk::Size(Vec::new()))
+        }
+        ([_, ..], _) => return Err(fail("unsupported Transfer-Encoding")),
+        ([], None) => Framing::Close,
+        // Repeated values must agree (RFC 9110 section 8.6).
+        ([], Some((length, rest))) => {
+            if length.is_empty()
+                || !length.bytes().all(|c| c.is_ascii_digit())
+                || rest.iter().any(|other| other != length)
+            {
+                return Err(fail("invalid Content-Length"));
+            }
+            match length.parse() {
+                Ok(length) if length <= limits.max_message_bytes => Framing::Length(length),
+                _ => return Err(too_large()),
+            }
+        }
+    };
+    Ok(Response::Document(Document {
+        headers,
+        body: Vec::new(),
+        framing,
+    }))
+}
+
+fn too_large() -> ProtocolError {
+    ProtocolError::new(1009, "information document too large")
+}
+
+// The body of a 200 response to a NIP-11 request as it arrives, and the
+// head's header fields.
+struct Document {
+    headers: Headers,
+    body: Vec<u8>,
+    framing: Framing,
+}
+
+// Where the body ends.
+enum Framing {
+    // After this many more bytes.
+    Length(usize),
+    // At the last chunk of the chunked transfer coding.
+    Chunked(Chunk),
+    // At EOF.
+    Close,
+}
+
+// The part of a chunked body being read (RFC 9112 section 7.1).
+enum Chunk {
+    // A chunk-size line, as read so far.
+    Size(Vec<u8>),
+    // Chunk data, with this many bytes to come.
+    Data(usize),
+    // The CRLF after chunk data, as read so far.
+    DataEnd(Vec<u8>),
+    // The trailer section, as read so far after the last chunk's line.
+    Trailer(Vec<u8>),
+}
+
+impl Document {
+    // Read body bytes, and return whether the body is complete.
+    fn read(&mut self, input: &mut &[u8], limits: Limits) -> Result<bool, ProtocolError> {
+        let chunk = match &mut self.framing {
+            Framing::Length(remaining) => return Ok(copy(input, remaining, &mut self.body)),
+            Framing::Close => {
+                if input.len() > limits.max_message_bytes - self.body.len() {
+                    return Err(too_large());
+                }
+                self.body.extend_from_slice(core::mem::take(input));
+                return Ok(false);
+            }
+            Framing::Chunked(chunk) => chunk,
+        };
+        let malformed = || fail("malformed chunked body");
+        loop {
+            match chunk {
+                Chunk::Size(line) => {
+                    let Some(line) = http::read_line(line, input, limits.max_header_bytes) else {
+                        return Ok(false);
+                    };
+                    let line = line.map_err(|_| malformed())?;
+                    let size = chunk_size(&line).ok_or_else(malformed)?;
+                    if size > limits.max_message_bytes - self.body.len() {
+                        return Err(too_large());
+                    }
+                    *chunk = match size {
+                        0 => Chunk::Trailer(line),
+                        size => Chunk::Data(size),
+                    };
+                }
+                Chunk::Data(remaining) => {
+                    if !copy(input, remaining, &mut self.body) {
+                        return Ok(false);
+                    }
+                    *chunk = Chunk::DataEnd(Vec::new());
+                }
+                Chunk::DataEnd(line) => {
+                    // Only the CRLF fits in two bytes.
+                    let Some(end) = http::read_line(line, input, 2) else {
+                        return Ok(false);
+                    };
+                    end.map_err(|_| malformed())?;
+                    *chunk = Chunk::Size(Vec::new());
+                }
+                // The trailer fields are ignored. The last chunk's line comes
+                // first, so the section reads as a head even when it is empty.
+                Chunk::Trailer(head) => {
+                    let Some(head) = http::read_head(head, input, limits.max_header_bytes) else {
+                        return Ok(false);
+                    };
+                    head.map_err(|_| malformed())?;
+                    return Ok(true);
+                }
+            }
+        }
+    }
+
+    // The result for the complete body.
+    fn finish(&mut self) -> Received {
+        match String::from_utf8(core::mem::take(&mut self.body)) {
+            Ok(text) => match RelayInformation::from_json(&text) {
+                Ok(information) => Received::Information {
+                    information: Box::new(information),
+                    headers: core::mem::take(&mut self.headers),
+                },
+                Err(error) => Received::Invalid { error, text },
+            },
+            Err(error) => Received::Invalid {
+                error: ParseError::Json("invalid UTF-8"),
+                text: String::from_utf8_lossy(error.as_bytes()).into_owned(),
+            },
+        }
+    }
+}
+
+// Move up to `remaining` bytes from `input` to `body`, and return whether
+// none remain.
+fn copy(input: &mut &[u8], remaining: &mut usize, body: &mut Vec<u8>) -> bool {
+    let (data, rest) = input.split_at((*remaining).min(input.len()));
+    body.extend_from_slice(data);
+    *remaining -= data.len();
+    *input = rest;
+    *remaining == 0
+}
+
+// The size in a chunk-size line such as `1A;name=value` and its CRLF.
+fn chunk_size(line: &[u8]) -> Option<usize> {
+    let line = core::str::from_utf8(line.strip_suffix(b"\r\n")?).ok()?;
+    let digits = line.split(';').next()?.trim_end_matches([' ', '\t']);
+    if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    usize::from_str_radix(digits, 16).ok()
 }
 
 // The relay's answer in Sec-WebSocket-Extensions list elements: nothing, or

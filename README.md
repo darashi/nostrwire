@@ -4,7 +4,7 @@ nostrwire converts between socket bytes and Nostr messages, for relays and for c
 
 - `no_std`: uses only `core` and `alloc`, with no dependencies and no `unsafe` code. Builds for `wasm32-unknown-unknown` and for bare-metal targets with atomic compare-and-swap, such as `riscv32imac-unknown-none-elf`. Requires Rust 1.88.
 - Handles the HTTP upgrade, WebSocket framing and permessage-deflate (RFC 6455, RFC 7692) on both sides, compressing by default.
-- Covers NIP-01 messages, filters and filter matching, BIP-340 signature verification, and NIPs 42, 45, 50, 67 and 77.
+- Covers NIP-01 messages, filters and filter matching, BIP-340 signature verification, and NIPs 11, 42, 45, 50, 67 and 77.
 - Makes malformed messages unrepresentable: an empty or overlong subscription ID, a malformed ID or key and an empty tag cannot be built, so nostrwire parses every message it encodes. Free text is not checked: an `OK` or `CLOSED` message needs the machine-readable prefix that NIP-01 requires, and the `#e` and `#p` values of a filter need the lowercase hex it requires.
 - Does not handle private keys. You sign events with a signer of your choice.
 
@@ -73,12 +73,14 @@ Create one `nostrwire::relay::Connection::default()` per client socket.
 | `Message { message, text }` | Handle the decoded `ClientMessage`, including authentication, count, and reconciliation requests. `text` is the message as received. For an `EVENT`, `ClientMessage::event_json_of(&text)` returns the event object as written, for storage that takes event JSON as is. |
 | `Invalid { reply, error, text }` | The Nostr message `text` was malformed. Write `encoder.frame(&reply)` to send the error response. The `ParseError` names the problem. A `NEG-ERR` reply ends that NIP-77 session, as NIP-77 says, so drop any state kept for it. |
 | `Opened { response, headers, path, encoder }` | Write the HTTP upgrade response, then continue. The headers include proxy fields such as `x-forwarded-for`. From now on, encode outgoing messages with `encoder`. |
-| `HttpRequest { method, headers, path, default_response }` | For an ordinary request without a body, such as a NIP-11 `GET` with `Accept: application/nostr+json`, write the default response or choose an HTTP response using the method and headers, then close the socket. The default answers `GET` and `HEAD` with a short text, a CORS preflight (`OPTIONS`) with 204, and other methods with 405. Its `GET`, `HEAD` and `OPTIONS` responses carry the `Access-Control-Allow-Origin`, `Access-Control-Allow-Methods` and `Access-Control-Allow-Headers` headers that NIP-11 requires, allowing any origin. Send the same headers with a NIP-11 document, because a browser's `GET` for it has no preflight. |
+| `HttpRequest { method, headers, path, default_response }` | For an ordinary request without a body, write an HTTP response, then close the socket. When `relay::is_information_request(&method, &headers)` holds, the request is a NIP-11 `GET` or `HEAD` with `Accept: application/nostr+json`: write `relay::information_response(&method, &information)`, which serves a `RelayInformation` as JSON. Otherwise write the default response or choose one using the method and headers. The default answers `GET` and `HEAD` with a short text, a CORS preflight (`OPTIONS`) with 204, and other methods with 405. The NIP-11 response and the default `GET`, `HEAD` and `OPTIONS` responses carry the `Access-Control-Allow-Origin`, `Access-Control-Allow-Methods` and `Access-Control-Allow-Headers` headers that NIP-11 requires, allowing any origin. |
 | `Write(bytes)` | Write these bytes (a Pong), then continue. |
 | `WriteAndClose(bytes)` | Write these bytes (an HTTP error or the echo of the client's Close), then close the socket. The bytes are empty when the client answers a Close you sent. |
 | `Failed { error, bytes }` | The client broke the WebSocket protocol. Write the Close frame in `bytes`, which carries `error.code`, then close the socket. The bytes are empty when you already sent a Close. |
 
 At EOF, call `connection.receive_eof()`. Write any bytes it returns before closing the socket. It returns bytes only for a partial HTTP request.
+
+`RelayInformation::default()` with its fields set builds the NIP-11 document. Every field is optional. The `pubkey` and `self_pubkey` fields are bytes, so they encode as the hex keys that NIP-11 requires. `extra` holds members that the type does not model, such as `relay_countries`, each a `RawJson` value that is checked when built, so the document always encodes to valid JSON.
 
 ### Send to a client
 
@@ -144,6 +146,8 @@ The `seed` is 32 secret random bytes, fresh for each connection. A client must m
 
 Frames that arrive in the same read as the upgrade response are kept and decoded.
 
+At EOF, call `connection.receive_eof()`. It returns `Failed` when the relay closed the socket before the upgrade response ended, and nothing once the connection is open.
+
 ### Send to a relay
 
 Call `encoder.frame(&message)` with a `ClientMessage`. The frame is masked, and compressed when the relay agreed to permessage-deflate. `ClientMessage::req`, `count` and `close` build the common requests, and `Filter::default()` with its fields set builds a filter. A request takes one `Filter`, or a `Vec<Filter>` for several. `SubscriptionId::new` checks that an ID is non-empty and at most 64 characters, as NIP-01 requires.
@@ -168,11 +172,52 @@ To end a connection, write `connection.close(1000, "")?` and keep reading until 
 
 | Setting | Default | Effect |
 | --- | --- | --- |
-| `with_limits` | 16 KiB of HTTP response headers, 1 MiB per incoming message | Longer response headers, counting any interim 1xx responses before them, fail the upgrade, and larger messages close the connection with 1009. With compression, the message limit applies to the decompressed size. |
+| `with_limits` | 16 KiB of HTTP response headers, 1 MiB per incoming message | Longer response headers, counting any interim 1xx responses before them, fail the upgrade, and larger messages close the connection with 1009. With compression, the message limit applies to the decompressed size. For a NIP-11 request, a larger document fails with 1009, and a chunked body's chunk-size lines and trailer section each get the header limit. |
 | `with_compression` | `Compression::default()`, a 12-bit window | Offer permessage-deflate with `client_max_window_bits` and, when the relay agrees, compress outgoing messages with the given window and effort, such as `Compression::new(12).with_effort(Effort::Fast)`; see [Compression](#compression). Incoming messages are decompressed transparently. |
 | `without_compression` | | Offer no permessage-deflate. |
 
 When the application performs the HTTP upgrade itself, use `client::Connection::upgraded(seed)`, which returns the connection and an encoder that does not compress. Its `request()` is empty. To compress, offer `client::Connection::DEFLATE_OFFER` as `Sec-WebSocket-Extensions` in the request and pass the response's values to `client::Connection::upgraded_with_extensions(seed, Compression::default(), agreed)`.
+
+### Fetch the relay information document
+
+To read a relay's NIP-11 document before connecting, or instead, create one `nostrwire::client::Connection::information_request(url)?` per socket. It takes the relay's `ws://` or `wss://` URL and no seed, because nothing is masked. Its `request()` is a `GET` of the same host, port and path with `Accept: application/nostr+json` and `Connection: close`, the request that `relay::is_information_request` accepts. Connect a socket to `connection.address()`, write `connection.request()`, then pass what the relay sends to `receive`. At EOF, call `connection.receive_eof()`, because a body without a length ends there. One result arrives:
+
+| `nostrwire::client::Received` | Application action |
+| --- | --- |
+| `Information { information, headers }` | The relay's `RelayInformation`, which `relay::information_response` serves. Close the socket. |
+| `Invalid { error, text }` | The relay answered 200 with a body `text` that is not one JSON object, such as an HTML page, an object with a repeated member name, one nested deeper than 32 levels, or one with an escaped surrogate without its pair, which a Rust string cannot hold. The `ParseError` names the problem. Close the socket. |
+| `Refused { status, headers }` | The relay answered with a final HTTP status other than 200, such as 404 or a redirect with a `location` header. Close the socket. Interim 1xx responses before it are skipped. |
+| `Failed { error, .. }` | The response is malformed, EOF cut it short, or it has a `Content-Encoding`, which nostrwire does not decode. A body larger than `max_message_bytes` fails with `error.code` 1009. Close the socket. |
+
+The body may have a `Content-Length`, use the chunked transfer coding or end at EOF. Its `Content-Type` is not checked, because relays also send `application/json`. Parsing is lenient, because NIP-11 has clients ignore what they do not understand. A field of the wrong type, such as a number for `name` or a key that is not lowercase hex, reads as absent. Members of the document that the type does not model, such as `relay_countries` from older relays, are kept in `extra` as written. Unknown members inside `limitation`, `fees` or a fee are dropped.
+
+```rust,no_run
+use nostrwire::client::{Connection, Received};
+use std::io::{Read, Write};
+use std::net::TcpStream;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut connection = Connection::information_request("ws://127.0.0.1:8080/")?;
+    let mut socket = TcpStream::connect(connection.address().unwrap())?;
+    socket.write_all(&connection.request())?;
+    let mut buffer = [0; 4096];
+    let received = loop {
+        let n = socket.read(&mut buffer)?;
+        if n == 0 {
+            break connection.receive_eof();
+        }
+        if let Some(received) = connection.receive(&mut &buffer[..n]) {
+            break Some(received);
+        }
+    };
+    match received {
+        Some(Received::Information { information, .. }) => println!("{}", information.to_json()),
+        Some(Received::Refused { status, .. }) => eprintln!("HTTP {status}"),
+        other => eprintln!("{other:?}"),
+    }
+    Ok(())
+}
+```
 
 ## Compression
 
@@ -242,6 +287,7 @@ When using a WebSocket implementation that handles text messages, use the JSON f
 
 | NIP | Client to relay | Relay to client |
 | --- | --- | --- |
+| [11 — Relay information document](https://github.com/nostr-protocol/nips/blob/master/11.md) | `client::Connection::information_request` sends an HTTP `GET` with `Accept: application/nostr+json` and reads the `RelayInformation` from the response; see [Fetch the relay information document](#fetch-the-relay-information-document). | `relay::information_response` serves a `RelayInformation` to a request that `relay::is_information_request` accepts. |
 | [42 — Authentication](https://github.com/nostr-protocol/nips/blob/master/42.md) | `ClientMessage::Auth` carries an `AuthEvent`, which `AuthEvent::try_from(event)` builds only from a kind-22242 event. `UnsignedEvent::auth` builds the event to sign. | `RelayMessage::Auth` carries the challenge. The relay acknowledges the signed response with `Ok`. |
 | [45 — Counting](https://github.com/nostr-protocol/nips/blob/master/45.md) | `ClientMessage::Count` carries the request ID and filters. The relay counts the union of the matches. | `RelayMessage::Count` carries the count and optional estimate flag and HyperLogLog registers. `Closed` refuses a count. |
 | [50 — Search](https://github.com/nostr-protocol/nips/blob/master/50.md) | `Filter::search` contains the query string, including any `key:value` terms. | Matching events arrive through the subscription. |
@@ -258,7 +304,7 @@ Applications that provide Negentropy reconciliation manage sessions separately f
 cargo run --offline --release --example relay
 ```
 
-The relay listens on `ws://127.0.0.1:8080/`. It accepts permessage-deflate, verifies the event ID and signature of each published note, stores it in memory, and replies with `OK`. To listen on another address, append `-- <IP>:<PORT>` to the command.
+The relay listens on `ws://127.0.0.1:8080/`. It accepts permessage-deflate, verifies the event ID and signature of each published note, stores it in memory, and replies with `OK`. To listen on another address, append `-- <IP>:<PORT>` to the command. It answers `curl -H 'Accept: application/nostr+json' http://127.0.0.1:8080/` with its NIP-11 document, which lists NIPs 1, 11, 45 and 50.
 
 In another terminal, run the client against it.
 
@@ -266,7 +312,7 @@ In another terminal, run the client against it.
 cargo run --offline --release --example client
 ```
 
-The client offers permessage-deflate, publishes a signed note, and prints each relay message as received, starting with the `OK`. It then requests the ten most recent notes:
+The client first fetches the relay's NIP-11 document over a separate socket and prints it as JSON. Then it offers permessage-deflate, publishes a signed note, and prints each relay message as received, starting with the `OK`. It then requests the ten most recent notes:
 
 ```json
 ["REQ","notes",{"kinds":[1],"limit":10}]

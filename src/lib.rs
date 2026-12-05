@@ -10,6 +10,11 @@
 //! [`client::Encoder`], so a message cannot be framed for the wrong role. The
 //! application owns the socket and performs all I/O.
 //!
+//! The relay's NIP-11 information document travels the same way: a client
+//! writes the request of [`client::Connection::information_request`], a
+//! relay answers it with [`relay::information_response`] and the client
+//! receives a [`RelayInformation`].
+//!
 //! nostrwire does not handle private keys. It verifies and matches events using
 //! public data only. Build an [`UnsignedEvent`] and sign it with a signer of
 //! your choice.
@@ -50,8 +55,9 @@ mod prelude {
 
 pub use error::{ParseError, Rejection};
 pub use protocol::{
-    AuthEvent, ClientMessage, Event, Filter, Filters, InvalidSignature, KindClass,
-    NegentropyMessage, NotAuthEvent, RelayMessage, SubscriptionId, Tag, TagName, UnsignedEvent,
+    AuthEvent, ClientMessage, Event, Fee, Fees, Filter, Filters, InvalidSignature, KindClass,
+    Limitation, NegentropyMessage, NotAuthEvent, RawJson, RelayInformation, RelayMessage,
+    SubscriptionId, Tag, TagName, UnsignedEvent,
 };
 
 #[cfg(doctest)]

@@ -17,14 +17,17 @@
 //! );
 //! ```
 use crate::prelude::*;
-use crate::websocket::http::{self, Deflate, PERMESSAGE_DEFLATE, has_token, window_bits};
+use crate::websocket::http::{
+    self, Deflate, NOSTR_JSON, PERMESSAGE_DEFLATE, has_token, window_bits,
+};
 use crate::websocket::{self, Compression, Event, Framer, Limits, ProtocolError, Session};
-use crate::{ClientMessage, ParseError, Rejection, RelayMessage};
+use crate::{ClientMessage, ParseError, Rejection, RelayInformation, RelayMessage};
 use core::fmt;
 
 // NIP-11 requires relays to accept CORS requests by sending these headers.
 // A browser's NIP-11 GET is a simple request without a preflight, so the
-// GET and HEAD responses carry them as well as the OPTIONS one.
+// GET and HEAD responses carry them as well as the OPTIONS one, and so does
+// the document from information_response.
 macro_rules! cors {
     () => {
         "Access-Control-Allow-Origin: *\r\n\
@@ -93,7 +96,9 @@ pub enum Received {
         encoder: Encoder,
     },
     /// An ordinary HTTP request without a body, such as a NIP-11 GET or a
-    /// CORS preflight. Write an HTTP response and close the socket.
+    /// CORS preflight. Write an HTTP response and close the socket. When
+    /// [`is_information_request`] holds, the response can be the NIP-11
+    /// document from [`information_response`].
     HttpRequest {
         /// The method, such as `GET`, `HEAD` or `OPTIONS`, as sent.
         method: String,
@@ -108,7 +113,7 @@ pub enum Received {
         /// Method Not Allowed for other methods. The `GET`, `HEAD` and
         /// `OPTIONS` responses carry the `Access-Control-Allow-Origin`,
         /// `-Methods` and `-Headers` headers that NIP-11 requires, allowing
-        /// any origin. A NIP-11 document sent instead needs the same headers.
+        /// any origin, and so does [`information_response`].
         default_response: &'static [u8],
     },
     /// Write these bytes (a Pong) and continue.
@@ -381,6 +386,61 @@ impl Connection {
             _ => Err(ProtocolError::new(1002, "connection is not open")),
         }
     }
+}
+
+/// Whether an ordinary HTTP request asks for the relay's NIP-11 information
+/// document: a `GET` or `HEAD` with an `Accept` header that lists
+/// `application/nostr+json`, in any case and with any parameters, unless its
+/// weight is `q=0`. A wildcard such as `*/*`, which browsers send, does not
+/// count. Pass the `method` and `headers` of [`Received::HttpRequest`].
+///
+/// ```
+/// use nostrwire::RelayInformation;
+/// use nostrwire::relay::{self, Connection, Received};
+///
+/// let request = b"GET / HTTP/1.1\r\nHost: relay.example\r\nAccept: application/nostr+json\r\n\r\n";
+/// let mut connection = Connection::default();
+/// let Some(Received::HttpRequest { method, headers, default_response, .. }) =
+///     connection.receive(&mut &request[..])
+/// else {
+///     panic!("expected an HTTP request");
+/// };
+/// let mut information = RelayInformation::default();
+/// information.name = Some("example".into());
+/// let response = if relay::is_information_request(&method, &headers) {
+///     relay::information_response(&method, &information)
+/// } else {
+///     default_response.to_vec()
+/// };
+/// assert!(response.starts_with(b"HTTP/1.1 200 OK\r\nContent-Type: application/nostr+json\r\n"));
+/// assert!(response.ends_with(br#"{"name":"example"}"#));
+/// ```
+pub fn is_information_request(method: &str, headers: &[(String, String)]) -> bool {
+    matches!(method, "GET" | "HEAD")
+        && headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("accept") && http::accepts(value, NOSTR_JSON)
+        })
+}
+
+/// The HTTP response that serves `information` as a NIP-11 document: 200 OK
+/// with `Content-Type: application/nostr+json`, the byte length of the JSON
+/// as `Content-Length`, the CORS headers that NIP-11 requires and
+/// `Connection: close`, then the JSON. For `HEAD` it has the same headers
+/// without the JSON. Send it for a request that [`is_information_request`]
+/// accepts, then close the socket. A client sends such a request, and reads
+/// the document back, with
+/// [`client::Connection::information_request`](crate::client::Connection::information_request).
+pub fn information_response(method: &str, information: &RelayInformation) -> Vec<u8> {
+    let body = information.to_json();
+    let mut response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {NOSTR_JSON}\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n",
+        body.len(),
+        cors!()
+    );
+    if method != "HEAD" {
+        response.push_str(&body);
+    }
+    response.into_bytes()
 }
 
 // Accept the first permessage-deflate offer whose parameters are valid and

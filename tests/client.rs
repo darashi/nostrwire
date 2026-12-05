@@ -461,6 +461,30 @@ fn frames_after_the_upgrade_response_in_the_same_read_are_kept() {
 }
 
 #[test]
+fn eof_before_the_upgrade_response_ends_fails() {
+    let response = upgrade_response(
+        &connect(),
+        &mut relay::Connection::default().with_any_path(),
+    );
+    for end in [0, 1, response.len() - 1] {
+        let mut client = connect();
+        assert!(client_feed(&mut client, &response[..end]).is_empty());
+        assert!(matches!(
+            client.receive_eof(),
+            Some(client::Received::Failed { error, bytes })
+                if error.code == 1002 && error.reason == "incomplete HTTP response" && bytes.is_empty()
+        ));
+        assert_eq!(client.receive_eof(), None);
+    }
+    let mut client = connect();
+    assert!(matches!(
+        &client_feed(&mut client, &response)[..],
+        [client::Received::Opened { .. }]
+    ));
+    assert_eq!(client.receive_eof(), None);
+}
+
+#[test]
 fn the_relay_must_not_mask_and_must_follow_the_frame_rules() {
     let (mut client, _) = client::Connection::upgraded([0; 32]);
     let masked = [

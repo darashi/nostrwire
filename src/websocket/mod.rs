@@ -65,15 +65,16 @@ pub(crate) fn accept(key: &str) -> String {
 /// exceed `max_header_bytes` with 400, and a client fails the handshake when
 /// the relay's response headers, together with any interim 1xx responses
 /// before them, exceed it. Either side fails with 1009 on a
-/// message larger than `max_message_bytes`.
+/// message larger than `max_message_bytes`, and so does a client on a NIP-11
+/// document larger than it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Limits {
     /// Bytes of the HTTP request or response line and headers. For a client,
     /// interim 1xx responses count too. The default is 16 KiB.
     pub max_header_bytes: usize,
-    /// Bytes of one incoming message after reassembly and decompression. The
-    /// default is 1 MiB.
+    /// Bytes of one incoming message after reassembly and decompression, or
+    /// of the body of a NIP-11 document. The default is 1 MiB.
     pub max_message_bytes: usize,
 }
 
@@ -86,11 +87,13 @@ impl Default for Limits {
     }
 }
 
-/// A WebSocket protocol violation that ends the connection.
+/// A WebSocket protocol violation that ends the connection, or a client's
+/// NIP-11 response that cannot be read.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ProtocolError {
     /// The Close status code: the one sent to the peer, or 1002 for a client
-    /// handshake failure.
+    /// handshake failure. A NIP-11 response fails with 1002, or with 1009
+    /// when its document is too large.
     pub code: u16,
     /// Why the input was rejected.
     pub reason: &'static str,

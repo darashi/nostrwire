@@ -1,4 +1,5 @@
-//! A Nostr client that publishes a note, reads recent notes and closes.
+//! A Nostr client that prints the relay's NIP-11 document, publishes a note,
+//! reads recent notes and closes.
 use nostrwire::client::{Connection, Received};
 use nostrwire::{ClientMessage, Filter, RelayMessage, SubscriptionId};
 use std::hash::{BuildHasher, RandomState};
@@ -27,6 +28,7 @@ fn main() -> io::Result<()> {
     if !url.starts_with("ws://") {
         return Err(io::Error::other("this example supports only ws:// URLs"));
     }
+    print_information(&url)?;
     let mut connection = Connection::new(&url, seed())
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     let (host, port) = connection.address().expect("built from a URL");
@@ -107,6 +109,37 @@ fn main() -> io::Result<()> {
             }
         }
     }
+}
+
+// Fetch the relay's NIP-11 document over its own socket and print it as JSON.
+// A relay need not serve one, so another answer is only reported.
+fn print_information(url: &str) -> io::Result<()> {
+    let mut connection = Connection::information_request(url)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let mut socket = TcpStream::connect(connection.address().expect("built from a URL"))?;
+    socket.write_all(&connection.request())?;
+    let mut buffer = [0; 8192];
+    let received = loop {
+        let size = match socket.read(&mut buffer) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        // A body without a length ends at EOF.
+        if size == 0 {
+            break connection.receive_eof();
+        }
+        if let Some(received) = connection.receive(&mut &buffer[..size]) {
+            break Some(received);
+        }
+    };
+    match received {
+        Some(Received::Information { information, .. }) => println!("{}", information.to_json()),
+        Some(Received::Refused { status, .. }) => {
+            eprintln!("No relay information document: HTTP {status}");
+        }
+        other => eprintln!("No relay information document: {other:?}"),
+    }
+    Ok(())
 }
 
 // Write the last bytes, then let the relay close the TCP connection first
