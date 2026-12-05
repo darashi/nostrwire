@@ -1,6 +1,7 @@
+use super::event::plain_event_message;
 use super::{
     AuthEvent, Event, Filter, Filters, NegentropyMessage, RelayMessage, SubscriptionId, negentropy,
-    parse_hex, plain_event_message,
+    parse_hex,
 };
 use crate::crypto::write_hex;
 use crate::json::{self, Value, quote};

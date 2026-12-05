@@ -1,6 +1,7 @@
+use super::event::plain_event_message;
 use super::{
-    Event, NegentropyMessage, SubscriptionId, is_event_command, negentropy, parse_hex,
-    plain_event_message, string, subscription, write_strings,
+    Event, NegentropyMessage, SubscriptionId, is_event_command, negentropy, parse_hex, string,
+    subscription, write_strings,
 };
 use crate::ParseError;
 use crate::crypto::{Hex, unhex_bytes, write_hex};
@@ -191,7 +192,9 @@ impl RelayMessage {
     /// Decode a relay message, checking its structure, including that each
     /// subscription ID is valid. Use [`Event::verify`] to check the signature
     /// of an event from an untrusted relay. Unknown commands and malformed
-    /// messages return a [`ParseError`].
+    /// messages return a [`ParseError`]. A malformed NIP-67 hint list of an
+    /// `EOSE` does not: hints that are not strings are dropped, a list that is
+    /// not an array reads as `None`, and elements after the list are ignored.
     pub fn parse(text: &str) -> Result<Self, ParseError> {
         if let Some((Some(subscription), event)) = plain_event_message(text, true) {
             return Ok(Self::Event {

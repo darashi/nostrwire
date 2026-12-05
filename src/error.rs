@@ -12,17 +12,21 @@ use core::fmt;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ParseError {
-    /// The text is not valid JSON. The reason names the syntax problem.
+    /// The text is not JSON that nostrwire reads: a syntax error, a repeated
+    /// object key, nesting deeper than 32 levels or an escaped surrogate
+    /// without its pair. The reason names the problem.
     Json(&'static str),
     /// A JSON value has the wrong type. The text names the expected type, such
     /// as `a string`.
     WrongType(&'static str),
-    /// A number is not an integer or is out of range for its field.
+    /// A number is not an integer or is out of range for its field, or the
+    /// `max_records` string of a `NEG-ERR` is not a decimal integer.
     InvalidInteger,
     /// A required event field is absent.
     MissingField(&'static str),
-    /// An event's ID, public key or signature, or a filter's `ids` or
-    /// `authors` value, is not lowercase hex of the expected length.
+    /// An event's ID, public key or signature, a filter's `ids` or `authors`
+    /// value, or the event ID of an `OK` message is not lowercase hex of the
+    /// expected length.
     InvalidHex,
     /// The `hll` of a NIP-45 count is not 256 bytes of hex, in either case.
     InvalidHll,
@@ -39,8 +43,9 @@ pub enum ParseError {
     NotAuthEvent,
     /// A [`TagName`](crate::TagName) is not one ASCII letter.
     InvalidTagName,
-    /// The message is valid JSON with the wrong overall shape. The reason
-    /// describes the expected shape.
+    /// The message is valid JSON with the wrong overall shape, such as an
+    /// unknown command or the wrong number of elements. The reason names the
+    /// problem.
     Shape(&'static str),
 }
 
@@ -70,9 +75,10 @@ impl core::error::Error for ParseError {}
 /// Why a relay rejects a client message, and the reply it sends.
 ///
 /// [`ClientMessage::parse`](crate::ClientMessage::parse) returns it. The reply
-/// carries the error text: an `OK` for an event whose ID could be read, a
-/// `CLOSED` or `NEG-ERR` for a request whose subscription ID is valid, and a
-/// `NOTICE` otherwise.
+/// carries the error text: an `OK` for an `EVENT` or `AUTH` with one event
+/// whose ID could be read, a `CLOSED` for a `REQ` or `COUNT` and a `NEG-ERR`
+/// for a NIP-77 message whose subscription ID is valid, and a `NOTICE`
+/// otherwise, such as for an `EVENT` or `CLOSE` with an extra element.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rejection {
     /// What is wrong with the message.

@@ -33,7 +33,8 @@ use crate::websocket::{self, Compression, Event, Framer, Limits, ProtocolError, 
 use crate::{ClientMessage, ParseError, RelayInformation, RelayMessage};
 use core::fmt;
 
-/// Why [`Connection::new`] rejected a URL.
+/// Why [`Connection::new`] or [`Connection::information_request`] rejected a
+/// URL.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InvalidUrl {
     reason: &'static str,
@@ -134,9 +135,10 @@ pub enum Received {
 ///
 /// It masks every frame with a new mask derived from the connection's secret
 /// seed, which is unpredictable without the seed. The `Debug` output does not
-/// show the seed. With compression, each message refers to the ones before
-/// it, so every message must go through this one encoder and every frame it
-/// returns must be written, in the order it returned them. Pings from
+/// show the seed. With context takeover ([`Encoder::refers_back`]), each
+/// message refers to the ones before it, so every message must go through
+/// this one encoder and every frame it returns must be written, in the order
+/// it returned them. Pings from
 /// [`Encoder::ping`] and Pong and Close frames from the [`Connection`] may be
 /// written in between. A writer thread can own the encoder.
 #[derive(PartialEq, Eq)]
@@ -150,7 +152,7 @@ impl fmt::Debug for Encoder {
 
 impl Encoder {
     /// Encode a message as one masked text frame. Only a [`ClientMessage`]
-    /// is accepted, because a relay rejects masked frames:
+    /// is accepted, because a client rejects masked frames:
     ///
     /// ```compile_fail,E0308
     /// let (_, mut encoder) = nostrwire::client::Connection::upgraded([0; 32]);
@@ -401,9 +403,9 @@ impl Connection {
     }
 
     /// Offer permessage-deflate (RFC 7692) and, when the relay agrees,
-    /// compress outgoing messages with context takeover. Incoming messages
-    /// are decompressed transparently, and `max_message_bytes` applies to the
-    /// decompressed size.
+    /// compress outgoing messages, with context takeover unless the relay asks
+    /// for none. Incoming messages are decompressed transparently, and
+    /// `max_message_bytes` applies to the decompressed size.
     pub fn with_compression(self, compression: Compression) -> Self {
         self.offering(Some(compression))
     }
@@ -423,7 +425,8 @@ impl Connection {
 
     /// The host and port to connect to, with IPv6 brackets removed, so the
     /// pair can be passed to `TcpStream::connect`. The port defaults to 80
-    /// for `ws://` and 443 for `wss://`. None for [`Connection::upgraded`].
+    /// for `ws://` and 443 for `wss://`. None for [`Connection::upgraded`] and
+    /// [`Connection::upgraded_with_extensions`].
     pub fn address(&self) -> Option<(&str, u16)> {
         let (Request::Upgrade { target, .. } | Request::Information(target)) =
             self.request.as_ref()?;
@@ -432,7 +435,8 @@ impl Connection {
 
     /// The HTTP request to write before anything else: the upgrade, or the
     /// NIP-11 request for [`Connection::information_request`]. Every call
-    /// returns the same bytes. Empty for [`Connection::upgraded`].
+    /// returns the same bytes. Empty for [`Connection::upgraded`] and
+    /// [`Connection::upgraded_with_extensions`].
     pub fn request(&self) -> Vec<u8> {
         let (target, seed, compression) = match &self.request {
             None => return Vec::new(),
@@ -582,7 +586,8 @@ impl Connection {
     /// with the [`Encoder`] after this frame, because RFC 6455 section 5.5.1
     /// forbids data frames after a Close. The connection must be open, the
     /// code one an endpoint may send (1000–1003, 1007–1014 or 3000–4999) and
-    /// the reason at most 123 bytes.
+    /// the reason at most 123 bytes. It returns an error if a Close was
+    /// already sent.
     pub fn close(&mut self, code: u16, reason: &str) -> Result<Vec<u8>, ProtocolError> {
         match &mut self.state {
             State::Open(session) => session.close(code, reason),

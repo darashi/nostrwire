@@ -138,11 +138,12 @@ pub enum Received {
 /// [`Received::Opened`], or from [`Connection::upgraded`] when the host
 /// performed the upgrade. Relay frames are not masked.
 ///
-/// With compression, each message refers to the ones before it, so every
-/// message must go through this one encoder and every frame it returns must
-/// be written, in the order it returned them. Pings from [`Encoder::ping`] and
-/// Pong and Close frames from the [`Connection`] may be written in between. A
-/// writer thread can own the encoder.
+/// With context takeover ([`Encoder::refers_back`]), each message refers to
+/// the ones before it, so every message must go through this one encoder and
+/// every frame it returns must be written, in the order it returned them.
+/// Pings from [`Encoder::ping`] and Pong and Close frames from the
+/// [`Connection`] may be written in between. A writer thread can own the
+/// encoder.
 #[derive(PartialEq, Eq)]
 pub struct Encoder(websocket::Encoder);
 
@@ -154,7 +155,7 @@ impl fmt::Debug for Encoder {
 
 impl Encoder {
     /// Encode a message as one text frame. Only a [`RelayMessage`] is
-    /// accepted, because a client rejects unmasked frames:
+    /// accepted, because a relay rejects unmasked frames:
     ///
     /// ```compile_fail,E0308
     /// let (_, mut encoder) = nostrwire::relay::Connection::upgraded();
@@ -297,9 +298,9 @@ impl Connection {
     }
 
     /// Accept a permessage-deflate (RFC 7692) offer from the client and
-    /// compress outgoing messages with context takeover. Incoming messages
-    /// are decompressed transparently, and `max_message_bytes` applies to the
-    /// decompressed size.
+    /// compress outgoing messages, with context takeover unless the client
+    /// asks for none. Incoming messages are decompressed transparently, and
+    /// `max_message_bytes` applies to the decompressed size.
     pub fn with_compression(self, compression: Compression) -> Self {
         Self {
             compression: Some(compression),
@@ -379,7 +380,8 @@ impl Connection {
     /// more messages with the [`Encoder`] after this frame, because RFC 6455
     /// section 5.5.1 forbids data frames after a Close. The connection must
     /// be open, the code one an endpoint may send (1000–1003, 1007–1014 or
-    /// 3000–4999) and the reason at most 123 bytes.
+    /// 3000–4999) and the reason at most 123 bytes. It returns an error if a
+    /// Close was already sent.
     pub fn close(&mut self, code: u16, reason: &str) -> Result<Vec<u8>, ProtocolError> {
         match &mut self.state {
             State::Open(session) => session.close(code, reason),

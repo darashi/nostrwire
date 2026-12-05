@@ -285,6 +285,10 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn space(&mut self) {
+        // Compact JSON puts most tokens right after the one before.
+        if self.peek(0).is_some_and(|byte| byte > b' ') {
+            return;
+        }
         let n = self
             .rest
             .bytes()
@@ -448,6 +452,21 @@ impl<'a> Parser<'a> {
         Ok(Value::Number(&start[..start.len() - self.rest.len()]))
     }
 
+    // number and then Value::integer, with a number of exactly `DIGITS`
+    // digits, the usual width of the field, converted without the grammar.
+    pub(crate) fn integer<T: core::str::FromStr, const DIGITS: usize>(&mut self) -> Result<T> {
+        let bytes = self.rest.as_bytes();
+        if let Some(b',' | b'}' | b' ' | b'\n' | b'\r' | b'\t') = bytes.get(DIGITS)
+            && bytes[0].is_ascii_digit()
+            && (DIGITS == 1 || bytes[0] != b'0')
+            && let Ok(value) = self.rest[..DIGITS].parse()
+        {
+            self.rest = &self.rest[DIGITS..];
+            return Ok(value);
+        }
+        self.number()?.integer()
+    }
+
     fn sequence(&mut self, end: &str, mut item: impl FnMut(&mut Self) -> Result<()>) -> Result<()> {
         self.space();
         if self.take(end) {
@@ -500,7 +519,7 @@ impl<'a> Parser<'a> {
     // eight members fail too, for value to decide.
     pub(crate) fn skip_value(&mut self, depth: u8) -> Result<()> {
         if depth > 32 {
-            return Err(ParseError::Json("JSON nesting limit exceeded"));
+            return Err(ParseError::Json("nesting limit exceeded"));
         }
         self.space();
         match self.rest.as_bytes().first() {
@@ -530,7 +549,7 @@ impl<'a> Parser<'a> {
 
     pub(crate) fn value(&mut self, depth: u8) -> Result<Value<'a>> {
         if depth > 32 {
-            return Err(ParseError::Json("JSON nesting limit exceeded"));
+            return Err(ParseError::Json("nesting limit exceeded"));
         }
         self.space();
         match self.rest.as_bytes().first() {
@@ -612,6 +631,22 @@ mod tests {
         let mut encoded = String::new();
         quote(&mut encoded, decoded.string().unwrap());
         assert_eq!(encoded, r#""日本語🚀と/\b\f\n\r\t\u0001\\\"終""#);
+    }
+
+    // Every ASCII character and two Unicode spaces before JSON whitespace, as
+    // in nostrjson.
+    #[test]
+    fn space_takes_only_json_whitespace() {
+        for c in (0..=127).map(char::from).chain(['\u{a0}', '\u{3000}']) {
+            let input = format!("{c} \t\r\n]");
+            let mut parser = Parser::new(&input);
+            parser.space();
+            let expected = match c {
+                ' ' | '\t' | '\r' | '\n' => "]",
+                _ => &input,
+            };
+            assert_eq!(parser.rest, expected, "{c:?}");
+        }
     }
 
     // Multibyte characters whose bytes differ from a special byte only in the

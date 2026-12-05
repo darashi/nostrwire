@@ -11,6 +11,7 @@ use crate::prelude::*;
 mod frames;
 pub(crate) mod http;
 
+pub use crate::deflate::Effort;
 pub(crate) use frames::{Event, Session};
 
 use crate::crypto::{sha1, sha256};
@@ -71,7 +72,9 @@ pub(crate) fn accept(key: &str) -> String {
 #[non_exhaustive]
 pub struct Limits {
     /// Bytes of the HTTP request or response line and headers. For a client,
-    /// interim 1xx responses count too. The default is 16 KiB.
+    /// interim 1xx responses count too, and for a NIP-11 body the limit also
+    /// bounds each chunk-size line and the trailer section. The default is
+    /// 16 KiB.
     pub max_header_bytes: usize,
     /// Bytes of one incoming message after reassembly and decompression, or
     /// of the body of a NIP-11 document. The default is 1 MiB.
@@ -87,13 +90,15 @@ impl Default for Limits {
     }
 }
 
-/// A WebSocket protocol violation that ends the connection, or a client's
-/// NIP-11 response that cannot be read.
+/// A WebSocket protocol violation that ends the connection, a client's NIP-11
+/// response that cannot be read, or a Ping payload or Close that the encoder
+/// or connection rejects. A rejected Ping or Close leaves the connection as it
+/// was.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ProtocolError {
-    /// The Close status code: the one sent to the peer, or 1002 for a client
-    /// handshake failure. A NIP-11 response fails with 1002, or with 1009
-    /// when its document is too large.
+    /// The Close status code: the one sent to the peer, if any, or 1002 for a
+    /// client handshake failure or a rejected Ping or Close. A NIP-11 response
+    /// fails with 1002, or with 1009 when its document is too large.
     pub code: u16,
     /// Why the input was rejected.
     pub reason: &'static str,
@@ -211,22 +216,6 @@ fn next_mask(seed: &[u8; 32]) -> [u8; 4] {
 pub struct Compression {
     window_bits: u8,
     effort: Effort,
-}
-
-/// How hard [`Compression`] searches each message for repeats. The peer
-/// decompresses either the same way.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Effort {
-    /// Try one earlier position for each repeat, found by a hash of four
-    /// bytes in a table a quarter the size from 10-bit windows up. With
-    /// context takeover a message takes 65 to 80% of the time, and frames
-    /// grow by up to 5% of the text, most with small windows.
-    Fast,
-    /// Try up to 32 earlier positions for each repeat, for the smallest
-    /// frames.
-    #[default]
-    Thorough,
 }
 
 impl Default for Compression {

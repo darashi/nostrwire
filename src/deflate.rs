@@ -16,7 +16,6 @@
 //! and each message costs about as much as on its own.
 
 use crate::prelude::*;
-use crate::websocket::Effort;
 
 const WINDOW: usize = 1 << 15;
 // The empty stored block that ends each message. Senders remove it and
@@ -402,6 +401,23 @@ fn match_length(a: &[u8], b: &[u8]) -> usize {
         .zip(&b[len..])
         .take_while(|(x, y)| x == y)
         .count()
+}
+
+/// How hard [`Compression`](crate::websocket::Compression) searches each
+/// message for repeats. The peer decompresses either the same way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Effort {
+    /// Try one earlier position for each repeat, found by a hash of four
+    /// bytes. With context takeover the table is a quarter the size from
+    /// 10-bit windows up. With
+    /// context takeover a message takes 65 to 80% of the time, and frames
+    /// grow by up to 5% of the text, most with small windows.
+    Fast,
+    /// Try up to 32 earlier positions for each repeat, for the smallest
+    /// frames.
+    #[default]
+    Thorough,
 }
 
 /// How hard the encoder works on each message: one row for each `Effort`.
