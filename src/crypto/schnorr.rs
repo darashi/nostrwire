@@ -439,7 +439,7 @@ fn split(k: Words) -> [(bool, u128); 2] {
 // Odd digits below 2^(WIDTH - 1) in absolute value whose nonzero entries are
 // at least WIDTH apart, so a 128-bit scalar needs about 128 / (WIDTH + 1)
 // additions of odd multiples.
-fn window_digits<const WIDTH: u32>(k: u128) -> [i8; 129] {
+fn window_digits<const WIDTH: u32>(k: u128) -> [i16; 129] {
     let mut digits = [0; 129];
     let mut rest = k;
     for digit in &mut digits {
@@ -453,7 +453,7 @@ fn window_digits<const WIDTH: u32>(k: u128) -> [i8; 129] {
             } else {
                 low
             };
-            *digit = value as i8;
+            *digit = value;
             // Subtract the digit and halve. Both are odd, so this is half of
             // rest - 1 less half of value - 1, which cannot overflow.
             let half = (value - 1) / 2;
@@ -514,7 +514,7 @@ fn combination(s: Words, e: Words, public_key: Affine) -> Point {
     // The key terms are subtracted, so their signs flip.
     let key_terms = split(e)
         .map(|(negative, magnitude)| (!negative, window_digits::<{ KEY_WIDTH }>(magnitude)));
-    let multiple = |table: &[Affine], digit: i8, negative: bool| {
+    let multiple = |table: &[Affine], digit: i16, negative: bool| {
         let multiple = table[usize::from(digit.unsigned_abs() / 2)];
         if (digit < 0) != negative {
             multiple.negate()
@@ -548,7 +548,11 @@ fn combination(s: Words, e: Words, public_key: Affine) -> Point {
     }
 }
 
-const GENERATOR_WIDTH: u32 = 8;
+// Wider generator digits mean fewer additions but larger tables, two of
+// GENERATOR_TABLE points: 128 KiB at 12, where verification was 4% faster
+// than at 8 with 8 KiB, and 2% slower than at 14 with 512 KiB.
+const GENERATOR_WIDTH: u32 = 12;
+const GENERATOR_TABLE: usize = 1 << (GENERATOR_WIDTH - 2);
 const KEY_WIDTH: u32 = 5;
 const KEY_TABLE: usize = 1 << (KEY_WIDTH - 2);
 
@@ -609,7 +613,7 @@ mod tests {
     fn generator_multiples_match() {
         let twice = Point::from_affine(GENERATOR).double().to_affine();
         let mut point = GENERATOR;
-        for i in 0..64 {
+        for i in 0..GENERATOR_TABLE {
             for (table, expected) in GENERATOR_MULTIPLES
                 .iter()
                 .zip([point, point.endomorphism()])
@@ -791,7 +795,7 @@ mod tests {
                 ),
                 (
                     window_digits::<{ GENERATOR_WIDTH }>(k),
-                    127,
+                    (1 << (GENERATOR_WIDTH - 1)) - 1,
                     GENERATOR_WIDTH as usize,
                 ),
             ] {
