@@ -94,7 +94,7 @@ impl Default for Limits {
 /// response that cannot be read, or a Ping payload or Close that the encoder
 /// or connection rejects. A rejected Ping or Close leaves the connection as it
 /// was.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProtocolError {
     /// The Close status code: the one sent to the peer, if any, or 1002 for a
     /// client handshake failure or a rejected Ping or Close. A NIP-11 response
