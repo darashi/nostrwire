@@ -566,11 +566,11 @@ fn handshake(
     if host.is_none_or(|host| http::authority(host).is_err()) {
         return Err(BAD);
     }
-    let upgrading = connection
-        || headers
-            .iter()
-            .any(|(name, _)| name == "upgrade" || name.starts_with("sec-websocket-"));
-    if !upgrading {
+    // Only `Upgrade: websocket` makes a WebSocket handshake. Without it the
+    // request is ordinary, so a proxy that always sends `Connection: upgrade`,
+    // or an `Upgrade: h2c` offer, which RFC 9110 section 7.8 lets a server
+    // ignore, still reaches the NIP-11 document.
+    if !upgrade {
         let default_response = match method {
             "GET" => GET_RESPONSE,
             "HEAD" => HEAD_RESPONSE,
@@ -588,7 +588,7 @@ fn handshake(
         ));
     }
     // RFC 6455 section 4.1: the opening handshake is a GET request.
-    if method != "GET" || !connection || !upgrade {
+    if method != "GET" || !connection {
         return Err(BAD);
     }
     let key = key.filter(|k| websocket::valid_key(k)).ok_or(BAD)?;

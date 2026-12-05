@@ -345,12 +345,8 @@ fn request_targets_with_control_characters_are_bad_requests() {
 #[test]
 fn incomplete_upgrade_or_request_body_is_rejected_on_root_get() {
     for header in [
-        "Connection: keep-alive, Upgrade",
         "Upgrade: websocket",
-        "Upgrade: h2c",
-        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
-        "Sec-WebSocket-Version: 13",
-        "Sec-WebSocket-Protocol: chat",
+        "Upgrade: websocket\r\nConnection: Upgrade",
         "Content-Length: 4",
         "Transfer-Encoding: chunked",
     ] {
@@ -358,6 +354,37 @@ fn incomplete_upgrade_or_request_body_is_rejected_on_root_get() {
         let events = feed(&mut Connection::default(), request.as_bytes());
         assert!(
             matches!(&events[..], [Received::WriteAndClose(bytes)] if bytes.starts_with(b"HTTP/1.1 400 ")),
+            "{header}"
+        );
+    }
+}
+
+#[test]
+fn requests_without_upgrade_websocket_are_ordinary_requests() {
+    // A proxy that always sends `Connection: upgrade`, an h2c offer and stray
+    // WebSocket headers do not make a handshake, so NIP-11 still works.
+    for header in [
+        "Connection: upgrade",
+        "Connection: keep-alive, Upgrade",
+        "Upgrade: h2c\r\nConnection: Upgrade, HTTP2-Settings\r\nHTTP2-Settings: AAMAAABkAARAAAAAAAIAAAAA",
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+        "Sec-WebSocket-Version: 13",
+        "Sec-WebSocket-Protocol: chat",
+    ] {
+        let request = format!(
+            "GET / HTTP/1.1\r\nHost: example.org\r\nAccept: application/nostr+json\r\n{header}\r\n\r\n"
+        );
+        let events = feed(&mut Connection::default(), request.as_bytes());
+        let [
+            Received::HttpRequest {
+                method, headers, ..
+            },
+        ] = &events[..]
+        else {
+            panic!("{header}: {events:?}");
+        };
+        assert!(
+            nostrwire::relay::is_information_request(method, headers),
             "{header}"
         );
     }
