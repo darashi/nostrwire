@@ -48,6 +48,31 @@ impl fmt::Display for InvalidUrl {
 
 impl core::error::Error for InvalidUrl {}
 
+/// Why [`Connection::with_header`] rejected a header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InvalidHeader {
+    reason: &'static str,
+}
+
+impl fmt::Display for InvalidHeader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.reason)
+    }
+}
+
+impl core::error::Error for InvalidHeader {}
+
+// Headers that nostrwire writes itself or that would change how the relay
+// reads the request.
+const RESERVED_HEADERS: [&str; 6] = [
+    "host",
+    "upgrade",
+    "connection",
+    "accept",
+    "content-length",
+    "transfer-encoding",
+];
+
 /// One result of decoding bytes read from a relay socket.
 #[derive(Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -283,6 +308,8 @@ pub struct Connection {
     limits: Limits,
     // None after an upgrade performed by the host.
     request: Option<Request>,
+    // Header lines from [`Connection::with_header`], each ending in CRLF.
+    headers: String,
 }
 
 impl Connection {
@@ -303,6 +330,7 @@ impl Connection {
                 seed,
                 compression: Some(Compression::default()),
             }),
+            headers: String::new(),
         })
     }
 
@@ -346,6 +374,7 @@ impl Connection {
             },
             limits: Limits::default(),
             request: Some(Request::Information(parse_url(url)?)),
+            headers: String::new(),
         })
     }
 
@@ -397,6 +426,7 @@ impl Connection {
             state: State::Open(session),
             limits: Limits::default(),
             request: None,
+            headers: String::new(),
         };
         (connection, Encoder(encoder))
     }
@@ -427,6 +457,57 @@ impl Connection {
         self
     }
 
+    /// Add a header to [`Connection::request`], such as a `User-Agent`, which
+    /// some relays require. Headers keep the order they were added in. The
+    /// name must be an HTTP token and the value visible text with inner
+    /// spaces or tabs, so neither can break the request. Names that
+    /// nostrwire writes itself or that change how the request is read are
+    /// refused, in any case: `Host`, `Upgrade`, `Connection`, `Accept`,
+    /// `Content-Length`, `Transfer-Encoding` and every `Sec-WebSocket-*`.
+    /// It has no effect on [`Connection::upgraded`], which sends no request.
+    ///
+    /// ```
+    /// use nostrwire::client::Connection;
+    ///
+    /// let connection = Connection::new("wss://relay.example/", [7; 32])
+    ///     .unwrap()
+    ///     .with_header("User-Agent", "example/1.0")
+    ///     .unwrap();
+    /// let request = String::from_utf8(connection.request()).unwrap();
+    /// assert!(request.ends_with("\r\nUser-Agent: example/1.0\r\n\r\n"));
+    /// assert!(Connection::new("wss://relay.example/", [7; 32])
+    ///     .unwrap()
+    ///     .with_header("User-Agent", "x\r\nHost: evil")
+    ///     .is_err());
+    /// ```
+    pub fn with_header(mut self, name: &str, value: &str) -> Result<Self, InvalidHeader> {
+        let token = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+        if name.is_empty() || !name.bytes().all(token) {
+            return Err(InvalidHeader {
+                reason: "header name is not an HTTP token",
+            });
+        }
+        let lower = name.to_ascii_lowercase();
+        if RESERVED_HEADERS.contains(&lower.as_str()) || lower.starts_with("sec-websocket-") {
+            return Err(InvalidHeader {
+                reason: "header is written by nostrwire",
+            });
+        }
+        let text = |b: u8| b == b' ' || b == b'\t' || (b'!'..=b'~').contains(&b) || b >= 0x80;
+        let edge = |b: &u8| *b == b' ' || *b == b'\t';
+        let bytes = value.as_bytes();
+        if !bytes.iter().copied().all(text)
+            || bytes.first().is_some_and(edge)
+            || bytes.last().is_some_and(edge)
+        {
+            return Err(InvalidHeader {
+                reason: "header value has a control character or surrounding whitespace",
+            });
+        }
+        self.headers.push_str(&format!("{name}: {value}\r\n"));
+        Ok(self)
+    }
+
     /// The host and port to connect to, with IPv6 brackets removed, so the
     /// pair can be passed to `TcpStream::connect`. The port defaults to 80
     /// for `ws://` and 443 for `wss://`. None for [`Connection::upgraded`] and
@@ -446,8 +527,8 @@ impl Connection {
             None => return Vec::new(),
             Some(Request::Information(target)) => {
                 return format!(
-                    "GET {} HTTP/1.1\r\nHost: {}\r\nAccept: {NOSTR_JSON}\r\nConnection: close\r\n\r\n",
-                    target.resource, target.authority
+                    "GET {} HTTP/1.1\r\nHost: {}\r\nAccept: {NOSTR_JSON}\r\nConnection: close\r\n{}\r\n",
+                    target.resource, target.authority, self.headers
                 )
                 .into_bytes();
             }
@@ -463,10 +544,11 @@ impl Connection {
             String::new()
         };
         format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\n{extensions}\r\n",
+            "GET {} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\n{extensions}{}\r\n",
             target.resource,
             target.authority,
-            key(seed)
+            key(seed),
+            self.headers
         )
         .into_bytes()
     }

@@ -1178,3 +1178,75 @@ fn frames_are_smaller_for_a_stream_of_similar_messages() {
     assert!(sizes[0] < alone * 3 / 4, "{sizes:?} vs {alone}");
     assert!(sizes[2] < sizes[0], "{sizes:?}");
 }
+
+#[test]
+fn added_headers_reach_the_relay_in_upgrade_and_information_requests() {
+    let client = connect()
+        .with_header("User-Agent", "searchnos/1.0 (+https://example.org)")
+        .unwrap()
+        .with_header("X-Trace", "a\tb")
+        .unwrap();
+    let mut relay = relay::Connection::default().with_any_path();
+    let [relay::Received::Opened { headers, .. }] = &relay_feed(&mut relay, &client.request())[..]
+    else {
+        panic!("expected an upgrade");
+    };
+    let added: Vec<_> = headers
+        .iter()
+        .filter(|(name, _)| name == "user-agent" || name == "x-trace")
+        .collect();
+    assert_eq!(
+        added,
+        [
+            &(
+                "user-agent".into(),
+                "searchnos/1.0 (+https://example.org)".into()
+            ),
+            &("x-trace".into(), "a\tb".into()),
+        ]
+    );
+
+    let information = client::Connection::information_request(URL)
+        .unwrap()
+        .with_header("User-Agent", "searchnos/1.0")
+        .unwrap();
+    let mut relay = relay::Connection::default().with_any_path();
+    let [
+        relay::Received::HttpRequest {
+            method, headers, ..
+        },
+    ] = &relay_feed(&mut relay, &information.request())[..]
+    else {
+        panic!("expected an HTTP request");
+    };
+    assert!(relay::is_information_request(method, headers));
+    assert!(headers.contains(&("user-agent".into(), "searchnos/1.0".into())));
+}
+
+#[test]
+fn headers_that_could_break_or_redirect_the_request_are_refused() {
+    for (name, value) in [
+        ("User-Agent", "x\r\nHost: evil"),
+        ("User-Agent", "x\n"),
+        ("User-Agent", "\0"),
+        ("User-Agent", " padded"),
+        ("User-Agent", "padded "),
+        ("", "x"),
+        ("User Agent", "x"),
+        ("User-Agent:", "x"),
+        ("host", "evil"),
+        ("UPGRADE", "h2c"),
+        ("Connection", "close"),
+        ("Accept", "*/*"),
+        ("Content-Length", "5"),
+        ("Transfer-Encoding", "chunked"),
+        ("Sec-WebSocket-Protocol", "nostr"),
+        ("sec-websocket-key", "x"),
+    ] {
+        assert!(
+            connect().with_header(name, value).is_err(),
+            "{name:?}: {value:?}"
+        );
+    }
+    assert!(connect().with_header("User-Agent", "").is_ok());
+}
