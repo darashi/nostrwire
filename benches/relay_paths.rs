@@ -41,6 +41,10 @@ fn event_paths(name: &str, event: Event) {
     measure(&format!("event/id/{name}"), || {
         black_box(&event).computed_id()
     });
+    // Storage keeps this canonical form, which holds only the signed fields.
+    measure(&format!("event/to-json/{name}"), || {
+        black_box(&event).to_json()
+    });
     let reply = RelayMessage::event(sid("notes"), event);
     measure(&format!("event/parse/{name}"), || {
         Event::from_json(black_box(&json)).unwrap()

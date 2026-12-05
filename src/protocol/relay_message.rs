@@ -1,7 +1,7 @@
 use super::event::plain_event_message;
 use super::{
-    Event, NegentropyMessage, SubscriptionId, is_event_command, negentropy, parse_hex, string,
-    subscription, write_strings,
+    Event, NegentropyMessage, SubscriptionId, negentropy, parse_hex, string, subscription,
+    write_strings,
 };
 use crate::ParseError;
 use crate::crypto::{Hex, unhex_bytes, write_hex};
@@ -97,8 +97,10 @@ impl RelayMessage {
     /// Encode an `EVENT` from event JSON as stored, without parsing it.
     /// [`RelayMessage::to_json`] of [`RelayMessage::event`] needs an [`Event`];
     /// this serves storage that keeps events as JSON. The subscription ID is
-    /// escaped, but `event_json` is not checked: pass a JSON object of an event
-    /// that was parsed before it was stored. Frame the result with
+    /// escaped, but `event_json` is not checked: pass the [`Event::to_json`] of
+    /// an event that was parsed before it was stored, not the JSON as
+    /// received, whose members, spacing and escapes outside the signed fields
+    /// anyone could have changed. Frame the result with
     /// [`relay::Encoder::text`](crate::relay::Encoder::text).
     ///
     /// ```
@@ -108,7 +110,6 @@ impl RelayMessage {
     /// let stored = r#"{"id":"..."}"#;
     /// let json = RelayMessage::event_json(&id, stored);
     /// assert_eq!(json, r#"["EVENT","a\"b",{"id":"..."}]"#);
-    /// assert_eq!(RelayMessage::event_json_of(&json), Some(stored));
     /// ```
     pub fn event_json(subscription: &SubscriptionId, event_json: &str) -> String {
         let mut out = String::with_capacity(event_json.len() + subscription.len() + 13);
@@ -118,17 +119,6 @@ impl RelayMessage {
         out.push_str(event_json);
         out.push(']');
         out
-    }
-
-    /// The event object of an `EVENT` message as written, such as the `text`
-    /// of a received message, to store without encoding it again. It finds
-    /// the object without checking it, so pass text that
-    /// [`RelayMessage::parse`] accepted. None for other messages.
-    pub fn event_json_of(text: &str) -> Option<&str> {
-        match json::array_elements(text)?[..] {
-            [command, _, event] if is_event_command(command) => Some(event),
-            _ => None,
-        }
     }
 
     /// An `OK` reply without the optional extra parameter. NIP-01 lets the

@@ -72,7 +72,7 @@ Create one `nostrwire::relay::Connection::default()` per client socket.
 
 | `nostrwire::relay::Received` | Application action |
 | --- | --- |
-| `Message { message, text }` | Handle the decoded `ClientMessage`, including authentication, count, and reconciliation requests. `text` is the message as received. For an `EVENT`, `ClientMessage::event_json_of(&text)` returns the event object as written, for storage that takes event JSON as is. |
+| `Message { message, text }` | Handle the decoded `ClientMessage`, including authentication, count, and reconciliation requests. `text` is the message as received. To store an `EVENT` as JSON, store `event.to_json()`, not `text`: members, spacing and escapes outside the signed fields are not covered by the signature, so anyone could have padded or altered them. |
 | `Invalid { reply, error, text }` | The Nostr message `text` was malformed. Write `encoder.frame(&reply)` to send the error response. The `ParseError` names the problem. A `NEG-ERR` reply ends that NIP-77 session, as NIP-77 says, so drop any state kept for it. |
 | `Opened { response, headers, path, encoder }` | Write the HTTP upgrade response, then continue. The headers include proxy fields such as `x-forwarded-for`. From now on, encode outgoing messages with `encoder`. |
 | `HttpRequest { method, headers, path, default_response }` | For an ordinary request without a body, write an HTTP response, then close the socket. When `relay::is_information_request(&method, &headers)` holds, the request is a NIP-11 `GET` or `HEAD` with `Accept: application/nostr+json`: write `relay::information_response(&method, &information)`, which serves a `RelayInformation` as JSON. Otherwise write the default response or choose one using the method and headers. The default answers `GET` with a short text, `HEAD` with the same headers and no body, a CORS preflight (`OPTIONS`) with 204, and other methods with 405. The NIP-11 response and the default `GET`, `HEAD` and `OPTIONS` responses carry the `Access-Control-Allow-Origin`, `Access-Control-Allow-Methods` and `Access-Control-Allow-Headers` headers that NIP-11 requires, allowing any origin. |
@@ -87,7 +87,7 @@ At EOF, call `connection.receive_eof()`. Write any bytes it returns before closi
 
 ### Send to a client
 
-Call `encoder.frame(&message)` with a `RelayMessage`. The encoder compresses the frame when the client agreed to permessage-deflate. Constructors such as `RelayMessage::ok`, `eose`, `closed`, `notice` and `count` leave the optional fields empty, and `RelayMessage::event` takes an `Event` or an `Arc<Event>`. Replies take the `SubscriptionId` from the client's request, which was checked when it was parsed. For storage that keeps events as JSON, `RelayMessage::event_json(&id, stored)` builds the `EVENT` without parsing the event again; frame it with `encoder.text`. It escapes the ID but trusts `stored` to be an event that was parsed before it was stored.
+Call `encoder.frame(&message)` with a `RelayMessage`. The encoder compresses the frame when the client agreed to permessage-deflate. Constructors such as `RelayMessage::ok`, `eose`, `closed`, `notice` and `count` leave the optional fields empty, and `RelayMessage::event` takes an `Event` or an `Arc<Event>`. Replies take the `SubscriptionId` from the client's request, which was checked when it was parsed. For storage that keeps events as JSON, `RelayMessage::event_json(&id, stored)` builds the `EVENT` without parsing the event again; frame it with `encoder.text`. It escapes the ID but trusts `stored` to be the `Event::to_json` of an event that was parsed before it was stored.
 
 ```rust
 use std::io::{self, Write};
@@ -139,7 +139,7 @@ The `seed` is 32 secret random bytes, fresh for each connection. A client must m
 
 | `nostrwire::client::Received` | Application action |
 | --- | --- |
-| `Message { message, text }` | Handle the decoded `RelayMessage`. Call `Event::verify` on events from relays you do not trust. `text` is the message as received, and `RelayMessage::event_json_of(&text)` returns the event object of an `EVENT`. |
+| `Message { message, text }` | Handle the decoded `RelayMessage`. Call `Event::verify` on events from relays you do not trust. `text` is the message as received. To store an event as JSON, store `event.to_json()`, which holds only the signed fields. |
 | `Invalid { error, text }` | The relay sent a malformed or unknown message `text`. The `ParseError` names the problem. The connection stays open. |
 | `Opened { headers, encoder }` | The relay accepted the upgrade. From now on, encode outgoing messages with `encoder`. |
 | `Refused { status, headers }` | The relay answered with a final HTTP status other than 101, such as 404 or a redirect with a `location` header. Close the socket. Interim 1xx responses before it, such as 103 Early Hints, are skipped. |

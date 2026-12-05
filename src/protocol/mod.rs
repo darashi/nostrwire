@@ -86,11 +86,6 @@ fn negentropy(value: &Value) -> json::Result<NegentropyMessage> {
     NegentropyMessage::try_from(bytes)
 }
 
-/// Whether a raw JSON array element is the string `EVENT`, however escaped.
-fn is_event_command(element: &str) -> bool {
-    json::parse(element).is_ok_and(|value| value.string() == Ok("EVENT"))
-}
-
 fn parse_hex<const N: usize>(value: &Value) -> json::Result<[u8; N]> {
     unhex(value.string()?).ok_or(ParseError::InvalidHex)
 }

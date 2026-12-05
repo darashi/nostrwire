@@ -75,8 +75,11 @@ fn subscription(value: &Value) -> Result<SubscriptionId, Rejection> {
 impl ClientMessage {
     /// Encode an `EVENT` from event JSON as stored, without parsing it, for
     /// example to publish events that a client keeps as JSON. `event_json` is
-    /// not checked: pass a JSON object of an event that was parsed before it
-    /// was stored. Frame the result with [`client::Encoder::text`](crate::client::Encoder::text).
+    /// not checked: pass the [`Event::to_json`](crate::Event::to_json) of an
+    /// event that was parsed before it was stored, not the JSON as received,
+    /// whose members, spacing and escapes outside the signed fields anyone
+    /// could have changed. Frame the result with
+    /// [`client::Encoder::text`](crate::client::Encoder::text).
     ///
     /// ```
     /// use nostrwire::ClientMessage;
@@ -84,21 +87,9 @@ impl ClientMessage {
     /// let stored = r#"{"id":"..."}"#;
     /// let json = ClientMessage::event_json(stored);
     /// assert_eq!(json, r#"["EVENT",{"id":"..."}]"#);
-    /// assert_eq!(ClientMessage::event_json_of(&json), Some(stored));
     /// ```
     pub fn event_json(event_json: &str) -> String {
         format!("[\"EVENT\",{event_json}]")
-    }
-
-    /// The event object of an `EVENT` message as written, such as the `text`
-    /// of a received message, to store without encoding it again. It finds
-    /// the object without checking it, so pass text that
-    /// [`ClientMessage::parse`] accepted. None for other messages.
-    pub fn event_json_of(text: &str) -> Option<&str> {
-        match json::array_elements(text)?[..] {
-            [command, event] if super::is_event_command(command) => Some(event),
-            _ => None,
-        }
     }
 
     /// A `REQ` that opens or replaces a subscription.

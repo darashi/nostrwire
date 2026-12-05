@@ -120,40 +120,6 @@ fn split_plain(text: &str) -> (&str, &str) {
     text.split_at(bytes.len() - tail.len() + end)
 }
 
-/// The elements of a top-level JSON array as written, without surrounding
-/// whitespace. It tracks strings and nesting only, so call it on text that
-/// parsed. None when the text is not an array.
-pub(crate) fn array_elements(text: &str) -> Option<Vec<&str>> {
-    let body = text.trim_matches([' ', '\n', '\r', '\t']);
-    let body = body.strip_prefix('[')?.strip_suffix(']')?;
-    let mut elements = Vec::new();
-    let (mut depth, mut in_string, mut escaped, mut start) = (0usize, false, false, 0);
-    for (i, byte) in body.bytes().enumerate() {
-        match byte {
-            _ if escaped => escaped = false,
-            b'\\' if in_string => escaped = true,
-            b'"' => in_string = !in_string,
-            _ if in_string => {}
-            b'[' | b'{' => depth += 1,
-            b']' | b'}' => depth = depth.checked_sub(1)?,
-            b',' if depth == 0 => {
-                elements.push(&body[start..i]);
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    elements.push(&body[start..]);
-    let elements: Vec<_> = elements
-        .into_iter()
-        .map(|element| element.trim_matches([' ', '\n', '\r', '\t']))
-        .collect();
-    if elements == [""] {
-        return Some(Vec::new());
-    }
-    Some(elements)
-}
-
 fn is_special(byte: u8) -> bool {
     matches!(byte, 0..=0x1f | b'"' | b'\\')
 }

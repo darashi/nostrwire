@@ -472,7 +472,7 @@ fn auth_events_answer_the_challenge_for_the_relay() {
 }
 
 #[test]
-fn stored_event_json_is_sent_and_extracted_as_written() {
+fn stored_event_json_is_sent_as_written() {
     let count = include_str!("data/events.jsonl").lines().count();
     for index in 0..count {
         let event = event(index);
@@ -482,7 +482,6 @@ fn stored_event_json_is_sent_and_extracted_as_written() {
             ClientMessage::parse(&client),
             Ok(ClientMessage::Event(event.clone()))
         );
-        assert_eq!(ClientMessage::event_json_of(&client), Some(stored.as_str()));
         for id in ["s", r#"a"b"#, r#"{]["#, r"back\slash", "字"] {
             let relay = RelayMessage::event_json(&sid(id), &stored);
             assert_eq!(
@@ -490,39 +489,29 @@ fn stored_event_json_is_sent_and_extracted_as_written() {
                 Ok(RelayMessage::event(sid(id), event.clone())),
                 "{relay}"
             );
-            assert_eq!(RelayMessage::event_json_of(&relay), Some(stored.as_str()));
         }
     }
-    // The object comes back byte for byte, whatever the spacing and escapes.
-    let spaced = format!(
-        "[ \"\\u0045VENT\" ,\n {} \t]\r\n",
-        include_str!("data/events.jsonl")
-            .lines()
-            .next()
+}
+
+#[test]
+fn unsigned_members_and_padding_do_not_reach_the_stored_form() {
+    // Anyone can add members, spacing or escapes outside the signed fields of
+    // an event. NIP-01 lets the event through, and its JSON for storage holds
+    // only what the signature covers.
+    let canonical = event(0).to_json();
+    let padded = format!(
+        "[\"EVENT\", {{\"relays\":[\"wss://evil.example\"],{}{}]",
+        " ".repeat(1000),
+        canonical
+            .strip_prefix('{')
             .unwrap()
-            .strip_prefix(r#"["EVENT","#)
-            .unwrap()
-            .strip_suffix(']')
-            .unwrap()
+            .replacen("\"kind\"", "\"\\u006bind\"", 1)
     );
-    let object = ClientMessage::event_json_of(&spaced).unwrap();
-    assert!(object.starts_with('{') && object.ends_with('}'));
-    assert_eq!(Event::from_json(object), Ok(event(0)));
-    let relay = format!(r#"[ "EVENT" , "x\"]" , {object} ]"#);
-    assert_eq!(RelayMessage::event_json_of(&relay), Some(object));
-    for other in [
-        r#"["REQ","s",{}]"#,
-        r#"["EVENT"]"#,
-        r#"["EVENT","s",{}]"#,
-        "[]",
-        "not json",
-        r#"["NOTICE","EVENT"]"#,
-    ] {
-        assert_eq!(ClientMessage::event_json_of(other), None, "{other}");
-    }
-    for other in [r#"["EVENT",{}]"#, r#"["OK","x",true,""]"#, "[]"] {
-        assert_eq!(RelayMessage::event_json_of(other), None, "{other}");
-    }
+    let Ok(ClientMessage::Event(parsed)) = ClientMessage::parse(&padded) else {
+        panic!("expected the padded event to parse");
+    };
+    assert!(parsed.verify());
+    assert_eq!(parsed.to_json(), canonical);
 }
 
 #[test]
