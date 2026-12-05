@@ -70,9 +70,11 @@ fn main() -> io::Result<()> {
                     println!("{text}");
                     match message {
                         RelayMessage::Ok { id, .. } if id == note.id => {
-                            let mut notes = Filter::default();
-                            notes.kinds = Some([1].into());
-                            notes.limit = Some(10);
+                            let notes = Filter {
+                                kinds: Some([1].into()),
+                                limit: Some(10),
+                                ..Filter::default()
+                            };
                             let req = ClientMessage::req(request.clone(), notes);
                             let encoder = encoder.as_mut().expect("opened before messages");
                             socket.write_all(&encoder.frame(&req))?;

@@ -32,7 +32,6 @@ use core::str::FromStr;
 /// assert_eq!(RelayInformation::from_json(&json), Ok(information));
 /// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct RelayInformation {
     /// The relay's name, which NIP-11 asks to keep under 30 characters.
     pub name: Option<String>,
@@ -92,7 +91,6 @@ const FIELDS: [&str; 14] = [
 /// The limits that a relay places on clients, the `limitation` object of a
 /// NIP-11 document. A request that exceeds them may be rejected.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct Limitation {
     /// The longest incoming message the relay decodes, in bytes of JSON.
     pub max_message_length: Option<u64>,
@@ -125,7 +123,6 @@ pub struct Limitation {
 
 /// The fees that a relay charges, the `fees` object of a NIP-11 document.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct Fees {
     /// Fees to be admitted to the relay.
     pub admission: Vec<Fee>,
@@ -150,7 +147,6 @@ pub struct Fees {
 /// );
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct Fee {
     /// The amount, in `unit`.
     pub amount: u64,

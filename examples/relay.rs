@@ -6,7 +6,9 @@ use nostrwire::relay::{
     Connection, Encoder, Received, information_response, is_information_request,
 };
 use nostrwire::websocket::Limits;
-use nostrwire::{ClientMessage, Event, Filters, RelayInformation, RelayMessage, SubscriptionId};
+use nostrwire::{
+    ClientMessage, Event, Filters, Limitation, RelayInformation, RelayMessage, SubscriptionId,
+};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -179,16 +181,18 @@ fn writer(mut socket: TcpStream) -> SyncSender<Outgoing> {
 // The NIP-11 document for clients that ask for it over HTTP. It lists the
 // NIPs this relay answers, so not 42 or 77, which it declines.
 fn information() -> RelayInformation {
-    let mut information = RelayInformation::default();
-    information.name = Some("nostrwire example".into());
-    information.description =
-        Some("An open relay that keeps events in memory until it exits.".into());
-    information.supported_nips = [1, 11, 45, 50].into();
-    information.version = Some(env!("CARGO_PKG_VERSION").into());
-    let limits = Limits::default();
-    information.limitation.max_message_length = u64::try_from(limits.max_message_bytes).ok();
-    information.limitation.max_subid_length = Some(64);
-    information
+    RelayInformation {
+        name: Some("nostrwire example".into()),
+        description: Some("An open relay that keeps events in memory until it exits.".into()),
+        supported_nips: [1, 11, 45, 50].into(),
+        version: Some(env!("CARGO_PKG_VERSION").into()),
+        limitation: Limitation {
+            max_message_length: u64::try_from(Limits::default().max_message_bytes).ok(),
+            max_subid_length: Some(64),
+            ..Limitation::default()
+        },
+        ..RelayInformation::default()
+    }
 }
 
 fn serve(socket: &mut TcpStream, relay: &Mutex<Relay>, id: usize) -> io::Result<Option<Vec<u8>>> {

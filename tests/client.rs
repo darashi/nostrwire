@@ -253,9 +253,11 @@ fn messages_flow_both_ways_with_and_without_compression() {
         assert_eq!(to_relay.compresses(), deflate);
         assert_eq!(to_client.compresses(), deflate);
 
-        let mut kinds = Filter::default();
-        kinds.kinds = Some([1].into());
-        kinds.limit = Some(10);
+        let kinds = Filter {
+            kinds: Some([1].into()),
+            limit: Some(10),
+            ..Filter::default()
+        };
         let outgoing = [
             ClientMessage::Event(note.clone()),
             ClientMessage::req(sid("notes"), kinds),

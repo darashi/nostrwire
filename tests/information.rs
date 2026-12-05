@@ -1,7 +1,7 @@
 use nostrwire::client;
 use nostrwire::relay::{self, Connection, Received};
 use nostrwire::websocket::Limits;
-use nostrwire::{Fee, ParseError, RawJson, RelayInformation, hex};
+use nostrwire::{Fee, Fees, Limitation, ParseError, RawJson, RelayInformation, hex};
 
 // The two example responses in NIP-11, as `jq` printed them.
 const NOSTR_WINE: &str = r#"{
@@ -79,29 +79,37 @@ fn headers(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
 
 #[test]
 fn the_examples_in_nip_11_parse() {
-    let mut wine = RelayInformation::default();
-    wine.contact = Some("wino@nostr.wine".into());
-    wine.description = Some("A paid nostr relay for wine enthusiasts and everyone else.".into());
-    wine.fees.admission = vec![Fee::new(18_888_000, "msats")];
-    wine.icon = Some("https://image.nostr.build/30acdce4a81926f386622a07343228ae99fa68d012d54c538c0b2129dffe400c.png".into());
-    wine.limitation.auth_required = Some(false);
-    wine.limitation.created_at_lower_limit = Some(94_608_000);
-    wine.limitation.created_at_upper_limit = Some(300);
-    wine.limitation.max_event_tags = Some(4000);
-    wine.limitation.max_limit = Some(1000);
-    wine.limitation.max_message_length = Some(524_288);
-    wine.limitation.max_subid_length = Some(71);
-    wine.limitation.max_subscriptions = Some(50);
-    wine.limitation.min_pow_difficulty = Some(0);
-    wine.limitation.payment_required = Some(true);
-    wine.limitation.restricted_writes = Some(true);
-    wine.name = Some("nostr.wine".into());
-    wine.payments_url = Some("https://nostr.wine/invoices".into());
-    wine.pubkey = key("4918eb332a41b71ba9a74b1dc64276cfff592e55107b93baae38af3520e55975");
-    wine.software = Some("https://nostr.wine".into());
-    wine.supported_nips = [1, 2, 4, 9, 11, 40, 42, 50, 70, 77].into();
-    wine.terms_of_service = Some("https://nostr.wine/terms".into());
-    wine.version = Some("0.3.3".into());
+    let wine = RelayInformation {
+        contact: Some("wino@nostr.wine".into()),
+        description: Some("A paid nostr relay for wine enthusiasts and everyone else.".into()),
+        fees: Fees {
+            admission: vec![Fee::new(18_888_000, "msats")],
+            ..Fees::default()
+        },
+        icon: Some("https://image.nostr.build/30acdce4a81926f386622a07343228ae99fa68d012d54c538c0b2129dffe400c.png".into()),
+        limitation: Limitation {
+            auth_required: Some(false),
+            created_at_lower_limit: Some(94_608_000),
+            created_at_upper_limit: Some(300),
+            max_event_tags: Some(4000),
+            max_limit: Some(1000),
+            max_message_length: Some(524_288),
+            max_subid_length: Some(71),
+            max_subscriptions: Some(50),
+            min_pow_difficulty: Some(0),
+            payment_required: Some(true),
+            restricted_writes: Some(true),
+            ..Limitation::default()
+        },
+        name: Some("nostr.wine".into()),
+        payments_url: Some("https://nostr.wine/invoices".into()),
+        pubkey: key("4918eb332a41b71ba9a74b1dc64276cfff592e55107b93baae38af3520e55975"),
+        software: Some("https://nostr.wine".into()),
+        supported_nips: [1, 2, 4, 9, 11, 40, 42, 50, 70, 77].into(),
+        terms_of_service: Some("https://nostr.wine/terms".into()),
+        version: Some("0.3.3".into()),
+        ..RelayInformation::default()
+    };
     assert_eq!(RelayInformation::from_json(NOSTR_WINE), Ok(wine));
 
     let land = RelayInformation::from_json(NOSTR_LAND).unwrap();
@@ -192,14 +200,22 @@ fn fields_of_the_wrong_type_read_as_absent() {
         }
     }"#;
     let information = RelayInformation::from_json(text).unwrap();
-    let mut expected = RelayInformation::default();
-    expected.supported_nips = [1, 42].into();
-    expected.limitation.max_subscriptions = Some(20);
-    expected.limitation.payment_required = Some(true);
-    expected.fees.admission = vec![Fee::new(21, "sats")];
     let mut kinds = Fee::new(3, "sats");
     kinds.kinds = Some([1].into());
-    expected.fees.publication = vec![kinds, Fee::new(2, "sats")];
+    let expected = RelayInformation {
+        supported_nips: [1, 42].into(),
+        limitation: Limitation {
+            max_subscriptions: Some(20),
+            payment_required: Some(true),
+            ..Limitation::default()
+        },
+        fees: Fees {
+            admission: vec![Fee::new(21, "sats")],
+            publication: vec![kinds, Fee::new(2, "sats")],
+            ..Fees::default()
+        },
+        ..RelayInformation::default()
+    };
     assert_eq!(information, expected);
 
     let other = r#"{"limitation":"none","fees":[],"supported_nips":"1,11"}"#;
@@ -231,45 +247,51 @@ fn text_that_is_not_a_json_object_is_an_error() {
 }
 
 fn every_field() -> RelayInformation {
-    let mut information = RelayInformation::default();
-    information.name = Some("Every \"field\"".into());
-    information.description = Some("Line one.\n\nLine two, 日本語.".into());
-    information.banner = Some("https://relay.example/banner.png".into());
-    information.icon = Some("https://relay.example/icon.png".into());
-    information.pubkey = Some([0xab; 32]);
-    information.self_pubkey = Some([0x01; 32]);
-    information.contact = Some("mailto:admin@relay.example".into());
-    information.supported_nips = [11, 1, 42].into();
-    information.software = Some("https://relay.example/software".into());
-    information.version = Some("1.2.3".into());
-    information.terms_of_service = Some("https://relay.example/terms".into());
-    information.payments_url = Some("https://relay.example/pay".into());
-    let limitation = &mut information.limitation;
-    limitation.max_message_length = Some(16384);
-    limitation.max_subscriptions = Some(300);
-    limitation.max_subid_length = Some(100);
-    limitation.max_limit = Some(5000);
-    limitation.max_event_tags = Some(100);
-    limitation.max_content_length = Some(8196);
-    limitation.min_pow_difficulty = Some(30);
-    limitation.auth_required = Some(true);
-    limitation.payment_required = Some(false);
-    limitation.restricted_writes = Some(true);
-    limitation.created_at_lower_limit = Some(31_536_000);
-    limitation.created_at_upper_limit = Some(3);
-    limitation.default_limit = Some(500);
-    information.fees.admission = vec![Fee::new(1_000_000, "msats")];
-    let mut monthly = Fee::new(5_000_000, "msats");
-    monthly.period = Some(2_592_000);
-    information.fees.subscription = vec![monthly];
-    let mut direct_messages = Fee::new(100, "msats");
-    direct_messages.kinds = Some([4].into());
-    information.fees.publication = vec![direct_messages];
-    information.extra.insert(
-        "relay_countries".into(),
-        RawJson::new(r#"["JP", "US"]"#).unwrap(),
-    );
-    information
+    RelayInformation {
+        name: Some("Every \"field\"".into()),
+        description: Some("Line one.\n\nLine two, 日本語.".into()),
+        banner: Some("https://relay.example/banner.png".into()),
+        icon: Some("https://relay.example/icon.png".into()),
+        pubkey: Some([0xab; 32]),
+        self_pubkey: Some([0x01; 32]),
+        contact: Some("mailto:admin@relay.example".into()),
+        supported_nips: [11, 1, 42].into(),
+        software: Some("https://relay.example/software".into()),
+        version: Some("1.2.3".into()),
+        terms_of_service: Some("https://relay.example/terms".into()),
+        payments_url: Some("https://relay.example/pay".into()),
+        limitation: Limitation {
+            max_message_length: Some(16384),
+            max_subscriptions: Some(300),
+            max_subid_length: Some(100),
+            max_limit: Some(5000),
+            max_event_tags: Some(100),
+            max_content_length: Some(8196),
+            min_pow_difficulty: Some(30),
+            auth_required: Some(true),
+            payment_required: Some(false),
+            restricted_writes: Some(true),
+            created_at_lower_limit: Some(31_536_000),
+            created_at_upper_limit: Some(3),
+            default_limit: Some(500),
+        },
+        fees: Fees {
+            admission: vec![Fee::new(1_000_000, "msats")],
+            subscription: vec![Fee {
+                period: Some(2_592_000),
+                ..Fee::new(5_000_000, "msats")
+            }],
+            publication: vec![Fee {
+                kinds: Some([4].into()),
+                ..Fee::new(100, "msats")
+            }],
+        },
+        extra: [(
+            "relay_countries".into(),
+            RawJson::new(r#"["JP", "US"]"#).unwrap(),
+        )]
+        .into(),
+    }
 }
 
 #[test]
@@ -308,8 +330,10 @@ fn every_field_encodes_and_parses_back() {
 fn encoding_writes_each_member_once_and_parses_back() {
     // An extra member named like a field is not written, so the field wins
     // and the document has no duplicate key.
-    let mut information = RelayInformation::default();
-    information.name = Some("field".into());
+    let mut information = RelayInformation {
+        name: Some("field".into()),
+        ..RelayInformation::default()
+    };
     for name in ["name", "self", "limitation", "fees"] {
         information
             .extra
@@ -394,8 +418,10 @@ fn nip_11_requests_are_recognized_by_method_and_accept() {
 
 #[test]
 fn the_response_carries_the_document_and_cors_headers() {
-    let mut information = RelayInformation::default();
-    information.name = Some("✨ relay".into());
+    let information = RelayInformation {
+        name: Some("✨ relay".into()),
+        ..RelayInformation::default()
+    };
     // The JSON is 20 bytes, of which the sparkle is 3.
     let head = "HTTP/1.1 200 OK\r\n\
         Content-Type: application/nostr+json\r\n\
@@ -417,8 +443,10 @@ fn the_response_carries_the_document_and_cors_headers() {
 // Bytes from a socket reach the document only for a NIP-11 request.
 #[test]
 fn a_relay_serves_the_document_to_nip_11_requests_only() {
-    let mut information = RelayInformation::default();
-    information.supported_nips = [1, 11].into();
+    let information = RelayInformation {
+        supported_nips: [1, 11].into(),
+        ..RelayInformation::default()
+    };
     let respond = |request: &str| {
         let mut connection = Connection::default();
         let Some(Received::HttpRequest {
@@ -865,5 +893,30 @@ fn other_statuses_are_refusals_and_other_bodies_are_invalid() {
     assert_eq!(
         failure(&fetch(&mut client, [&served(&information)[..]])),
         (1002, "response headers too long")
+    );
+}
+
+#[test]
+fn documents_build_from_struct_literals() {
+    let information = nostrwire::RelayInformation {
+        name: Some("example".into()),
+        limitation: nostrwire::Limitation {
+            max_limit: Some(500),
+            ..Default::default()
+        },
+        fees: nostrwire::Fees {
+            admission: vec![nostrwire::Fee {
+                amount: 1000,
+                unit: "msats".into(),
+                period: None,
+                kinds: None,
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert_eq!(
+        information.to_json(),
+        r#"{"name":"example","limitation":{"max_limit":500},"fees":{"admission":[{"amount":1000,"unit":"msats"}]}}"#
     );
 }

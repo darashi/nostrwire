@@ -41,8 +41,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             match received {
                 Received::Opened { encoder: agreed, .. } => {
                     let encoder = encoder.insert(agreed);
-                    let mut notes = Filter::default();
-                    notes.kinds = Some([1].into());
+                    let notes = Filter { kinds: Some([1].into()), ..Filter::default() };
                     let req = ClientMessage::req(SubscriptionId::new("notes")?, notes);
                     socket.write_all(&encoder.frame(&req))?;
                 }
@@ -154,15 +153,17 @@ At EOF, call `connection.receive_eof()`. It returns `Failed` when the relay clos
 
 ### Send to a relay
 
-Call `encoder.frame(&message)` with a `ClientMessage`. The frame is masked, and compressed when the relay agreed to permessage-deflate. `ClientMessage::req`, `count` and `close` build the common requests, and `Filter::default()` with its fields set builds a filter. A request takes one `Filter`, or a `Vec<Filter>` for several. `SubscriptionId::new` checks that an ID is non-empty and at most 64 characters (Unicode scalar values), as NIP-01 requires.
+Call `encoder.frame(&message)` with a `ClientMessage`. The frame is masked, and compressed when the relay agreed to permessage-deflate. `ClientMessage::req`, `count` and `close` build the common requests, and a struct literal ending in `..Filter::default()` builds a filter. A request takes one `Filter`, or a `Vec<Filter>` for several. `SubscriptionId::new` checks that an ID is non-empty and at most 64 characters (Unicode scalar values), as NIP-01 requires.
 
 ```rust
 use nostrwire::{ClientMessage, Filter, SubscriptionId, client};
 
 let (mut connection, mut encoder) = client::Connection::upgraded([7; 32]);
-let mut notes = Filter::default();
-notes.kinds = Some([1].into());
-notes.limit = Some(10);
+let notes = Filter {
+    kinds: Some([1].into()),
+    limit: Some(10),
+    ..Filter::default()
+};
 let req = ClientMessage::req(SubscriptionId::new("notes").unwrap(), notes);
 assert_eq!(req.to_json(), r#"["REQ","notes",{"kinds":[1],"limit":10}]"#);
 let frame = encoder.frame(&req);

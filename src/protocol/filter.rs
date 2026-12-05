@@ -11,7 +11,6 @@ use core::ops::Deref;
 /// is set, apart from `limit` and `search`, which [`Filter::matches`]
 /// ignores. The default filter matches every event.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct Filter {
     /// Event IDs to accept.
     pub ids: Option<BTreeSet<[u8; 32]>>,

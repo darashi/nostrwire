@@ -8,11 +8,6 @@ use core::fmt::{self, Write};
 use core::ops::Deref;
 
 /// A signed NIP-01 event.
-///
-/// The fields are those NIP-01 fixes, so the struct is exhaustive and can be
-/// built with a struct literal. [`Filter`](crate::Filter) is
-/// `non_exhaustive` instead, because later NIPs add filter fields such as
-/// `search`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Event {
     /// SHA-256 of the canonical serialization.

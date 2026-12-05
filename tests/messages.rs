@@ -45,10 +45,12 @@ fn tagged() -> Event {
 
 fn full_filter() -> Filter {
     let note = event(0);
-    let mut filter = Filter::default();
-    filter.ids = Some([note.id, [0; 32]].into());
-    filter.authors = Some([note.pubkey].into());
-    filter.kinds = Some([0, 1, 30023].into());
+    let mut filter = Filter {
+        ids: Some([note.id, [0; 32]].into()),
+        authors: Some([note.pubkey].into()),
+        kinds: Some([0, 1, 30023].into()),
+        ..Filter::default()
+    };
     filter
         .tags
         .insert(tag("e"), [nostrwire::hex::encode(&note.id)].into());
@@ -68,8 +70,10 @@ fn full_filter() -> Filter {
 fn every_client_message_round_trips_through_json() {
     let mut auth = event(0);
     auth.kind = AuthEvent::KIND;
-    let mut kinds = Filter::default();
-    kinds.kinds = Some([1].into());
+    let kinds = Filter {
+        kinds: Some([1].into()),
+        ..Filter::default()
+    };
     let messages = [
         ClientMessage::Event(event(0)),
         ClientMessage::Event(tagged()),
@@ -120,8 +124,10 @@ fn filters_round_trip_through_json() {
         assert_eq!(Filter::from_json(&json), Ok(filter), "{json}");
     }
     // Unknown fields are ignored with whatever value they hold.
-    let mut kinds = Filter::default();
-    kinds.kinds = Some([1].into());
+    let kinds = Filter {
+        kinds: Some([1].into()),
+        ..Filter::default()
+    };
     assert_eq!(
         Filter::from_json(r##"{"kinds":[1],"x":2,"#ab":{"y":[null]},"#1":[3]}"##),
         Ok(kinds)
@@ -134,10 +140,12 @@ fn filters_round_trip_through_json() {
 
 #[test]
 fn client_messages_encode_as_nip01_json() {
-    let mut filter = Filter::default();
-    filter.kinds = Some([1].into());
-    filter.limit = Some(10);
-    filter.tags.insert(tag("t"), ["rust".into()].into());
+    let filter = Filter {
+        kinds: Some([1].into()),
+        limit: Some(10),
+        tags: [(tag("t"), ["rust".into()].into())].into(),
+        ..Filter::default()
+    };
     assert_eq!(
         ClientMessage::req(sid("notes"), vec![filter, Filter::default()]).to_json(),
         r##"["REQ","notes",{"kinds":[1],"#t":["rust"],"limit":10},{}]"##
@@ -517,10 +525,14 @@ fn unsigned_members_and_padding_do_not_reach_the_stored_form() {
 #[test]
 fn filter_lists_encode_as_arrays_and_match_like_a_req() {
     let note = event(0);
-    let mut by_kind = Filter::default();
-    by_kind.kinds = Some([note.kind].into());
-    let mut other_kind = Filter::default();
-    other_kind.kinds = Some([note.kind + 1].into());
+    let by_kind = Filter {
+        kinds: Some([note.kind].into()),
+        ..Filter::default()
+    };
+    let other_kind = Filter {
+        kinds: Some([note.kind + 1].into()),
+        ..Filter::default()
+    };
     let mut filters = Filters::from(vec![other_kind.clone(), by_kind.clone()]);
     assert!(filters.matches(&note));
     assert!(!Filters::from(other_kind.clone()).matches(&note));
