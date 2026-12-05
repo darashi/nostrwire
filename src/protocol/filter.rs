@@ -1,7 +1,7 @@
-use super::{Event, parse_hex, write_strings};
+use super::{Event, read_hex, read_string, write_strings};
 use crate::ParseError;
 use crate::crypto::Hex;
-use crate::json::{self, Value, quote};
+use crate::json::{self, Parser, Seen, quote};
 use crate::prelude::*;
 use alloc::collections::{BTreeMap, BTreeSet};
 use core::fmt::{self, Write};
@@ -72,6 +72,14 @@ impl TagName {
     pub fn as_str(&self) -> &str {
         core::str::from_utf8(core::slice::from_ref(&self.0)).expect("an ASCII letter")
     }
+
+    // A different number below 52 for each letter.
+    fn index(self) -> u32 {
+        match self.0 {
+            b'A'..=b'Z' => u32::from(self.0 - b'A'),
+            _ => u32::from(self.0 - b'a') + 26,
+        }
+    }
 }
 
 impl core::str::FromStr for TagName {
@@ -141,11 +149,7 @@ impl Filters {
 
     /// Decode a JSON array of filters, which may be empty.
     pub fn from_json(text: &str) -> Result<Self, ParseError> {
-        json::parse(text)?
-            .array()?
-            .iter()
-            .map(Filter::from_value)
-            .collect::<json::Result<_>>()
+        json::decode(text, |parser| parser.collect(|p| Filter::read(p, 1))).map(Self)
     }
 }
 
@@ -200,13 +204,6 @@ impl<'a> IntoIterator for &'a Filters {
     }
 }
 
-fn parse_set<'a, T: Ord>(
-    value: &Value<'a>,
-    element: impl Fn(&Value<'a>) -> json::Result<T>,
-) -> json::Result<BTreeSet<T>> {
-    value.array()?.iter().map(element).collect()
-}
-
 impl Filter {
     /// Check the NIP-01 conditions: `ids`, `authors`, `kinds`, `since`,
     /// `until` and single-letter tag values, where an event matches a tag
@@ -253,7 +250,7 @@ impl Filter {
     /// one ASCII letter, are ignored with their values, because clients send
     /// extensions that a relay may not know.
     pub fn from_json(text: &str) -> Result<Self, ParseError> {
-        Self::from_value(&json::parse(text)?)
+        json::decode(text, |parser| Self::read(parser, 0))
     }
 
     pub(crate) fn write_json(&self, out: &mut String) {
@@ -320,26 +317,33 @@ impl Filter {
         out.push('}');
     }
 
-    pub(super) fn from_value(value: &Value) -> json::Result<Self> {
+    // The filter object at the parser, nested at `depth`.
+    pub(super) fn read(parser: &mut Parser<'_>, depth: u8) -> json::Result<Self> {
         let mut filter = Self::default();
-        for (name, value) in value.object()? {
-            match name.as_ref() {
-                "ids" => filter.ids = Some(parse_set(value, parse_hex)?),
-                "authors" => filter.authors = Some(parse_set(value, parse_hex)?),
-                "kinds" => filter.kinds = Some(parse_set(value, Value::integer)?),
-                "since" => filter.since = Some(value.integer()?),
-                "until" => filter.until = Some(value.integer()?),
-                "limit" => filter.limit = Some(value.integer()?),
-                "search" => filter.search = Some(value.string()?.to_owned()),
-                _ => {
-                    let Some(Ok(name)) = name.strip_prefix('#').map(TagName::new) else {
-                        continue;
-                    };
-                    let values = parse_set(value, |v| v.string().map(str::to_owned))?;
-                    filter.tags.insert(name, values);
-                }
+        let mut seen = Seen::default();
+        let depth = depth + 1;
+        parser.object(Parser::string, |p, name| {
+            let f = &mut filter;
+            match &*name {
+                "ids" => seen.set(0, &mut f.ids, || p.collect(read_hex).map(Some)),
+                "authors" => seen.set(1, &mut f.authors, || p.collect(read_hex).map(Some)),
+                "kinds" => seen.set(2, &mut f.kinds, || {
+                    p.collect(Parser::integer::<u16, 1>).map(Some)
+                }),
+                "since" => seen.set(3, &mut f.since, || p.integer::<_, 10>().map(Some)),
+                "until" => seen.set(4, &mut f.until, || p.integer::<_, 10>().map(Some)),
+                "limit" => seen.set(5, &mut f.limit, || p.integer::<_, 3>().map(Some)),
+                "search" => seen.set(6, &mut f.search, || read_string(p).map(Some)),
+                _ => match name.strip_prefix('#').map(TagName::new) {
+                    Some(Ok(tag)) => {
+                        seen.insert(7 + tag.index())?;
+                        f.tags.insert(tag, p.collect(read_string)?);
+                        Ok(())
+                    }
+                    _ => p.skip_value(depth),
+                },
             }
-        }
+        })?;
         Ok(filter)
     }
 }

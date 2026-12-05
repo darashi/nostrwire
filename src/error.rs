@@ -13,8 +13,10 @@ use core::fmt;
 #[non_exhaustive]
 pub enum ParseError {
     /// The text is not JSON that nostrwire reads: a syntax error, a repeated
-    /// object key, nesting deeper than 32 levels or an escaped surrogate
-    /// without its pair. The reason names the problem.
+    /// member that nostrwire reads, such as a second `kinds` in a filter,
+    /// nesting deeper than 32 levels or an escaped surrogate without its pair.
+    /// A repeated member that nostrwire skips, such as an unknown member of
+    /// an event, is not an error. The reason names the problem.
     Json(&'static str),
     /// A JSON value has the wrong type. The text names the expected type, such
     /// as `a string`.
@@ -78,7 +80,10 @@ impl core::error::Error for ParseError {}
 /// carries the error text: an `OK` for an `EVENT` or `AUTH` with one event
 /// whose ID could be read, a `CLOSED` for a `REQ` or `COUNT` and a `NEG-ERR`
 /// for a NIP-77 message whose subscription ID is valid, and a `NOTICE`
-/// otherwise, such as for an `EVENT` or `CLOSE` with an extra element.
+/// otherwise, such as for an `EVENT` or `CLOSE` with an extra element. The
+/// error is the first problem found reading the message from its start, and
+/// a [`ParseError::Json`] always gets a `NOTICE`, since the message cannot be
+/// read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rejection {
     /// What is wrong with the message.

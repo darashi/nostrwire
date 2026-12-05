@@ -159,7 +159,7 @@ fn parse_errors_are_matchable_and_readable() {
     let json = event(0).to_json();
     for (text, expected) in [
         (
-            "\"abc".to_owned(),
+            "{\"abc".to_owned(),
             ParseError::Json("unexpected end of JSON"),
         ),
         ("[]".to_owned(), ParseError::WrongType("an object")),

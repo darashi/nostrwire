@@ -17,15 +17,8 @@ pub use subscription::SubscriptionId;
 
 use crate::ParseError;
 use crate::crypto::{unhex, unhex_bytes};
-use crate::json::{self, Value, quote};
-
-fn string(value: &Value) -> json::Result<String> {
-    value.string().map(str::to_owned)
-}
-
-fn subscription(value: &Value) -> json::Result<SubscriptionId> {
-    SubscriptionId::new(value.string()?)
-}
+use crate::json::{self, Parser, quote};
+use alloc::borrow::Cow;
 
 /// A binary NIP-77 Negentropy message. It starts with the protocol version
 /// byte, so it is never empty.
@@ -83,13 +76,28 @@ impl TryFrom<Vec<u8>> for NegentropyMessage {
     }
 }
 
-fn negentropy(value: &Value) -> json::Result<NegentropyMessage> {
-    let bytes = unhex_bytes(value.string()?).ok_or(ParseError::InvalidNegentropyHex)?;
+fn read_string(parser: &mut Parser<'_>) -> json::Result<String> {
+    parser.string().map(Cow::into_owned)
+}
+
+fn read_subscription(parser: &mut Parser<'_>) -> json::Result<SubscriptionId> {
+    SubscriptionId::new(parser.string()?)
+}
+
+fn read_negentropy(parser: &mut Parser<'_>) -> json::Result<NegentropyMessage> {
+    let bytes = unhex_bytes(&parser.string()?).ok_or(ParseError::InvalidNegentropyHex)?;
     NegentropyMessage::try_from(bytes)
 }
 
-fn parse_hex<const N: usize>(value: &Value) -> json::Result<[u8; N]> {
-    unhex(value.string()?).ok_or(ParseError::InvalidHex)
+// Hex digits are plain characters, so a value that decodes needs no scan for
+// escapes. The digits are taken unchecked: a quote or an escape among them
+// fails to decode, and Parser::lenient checks the value again from its start.
+fn read_hex<const N: usize>(parser: &mut Parser<'_>) -> json::Result<[u8; N]> {
+    match parser.take_raw_string(N * 2) {
+        Some(digits) => unhex(digits),
+        None => unhex(&parser.string()?),
+    }
+    .ok_or(ParseError::InvalidHex)
 }
 
 fn write_strings<'a>(out: &mut String, strings: impl IntoIterator<Item = &'a String>) {

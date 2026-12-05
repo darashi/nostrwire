@@ -1,6 +1,7 @@
+use super::{read_hex, read_string};
 use crate::ParseError;
-use crate::crypto::{Hex, unhex};
-use crate::json::{self, Value, quote};
+use crate::crypto::Hex;
+use crate::json::{self, Parser, Seen, quote};
 use crate::prelude::*;
 use alloc::collections::{BTreeMap, BTreeSet};
 use core::fmt::{Display, Write};
@@ -192,7 +193,12 @@ impl RawJson {
     /// Check that `text` is one JSON value and keep it without surrounding
     /// whitespace. Otherwise return the [`ParseError`] that names the problem.
     pub fn new(text: &str) -> Result<Self, ParseError> {
-        json::member_text(text).map(|text| Self(text.to_owned()))
+        // Checked as the value of a document member, one level deeper than
+        // alone.
+        let mut parser = Parser::new(text);
+        let value = parser.raw(1)?;
+        parser.end()?;
+        Ok(Self(value.to_owned()))
     }
 
     /// The JSON text.
@@ -260,14 +266,29 @@ impl<'a> Object<'a> {
     }
 }
 
-// A field of the wrong type reads as absent, and so does an array element.
-fn string(value: &Value) -> Option<String> {
-    value.string().ok().map(str::to_owned)
+// A value of the wrong type reads as None, and so does an array element. The
+// error is a syntax error.
+fn text(parser: &mut Parser<'_>, depth: u8) -> json::Result<Option<String>> {
+    parser.lenient(depth, read_string)
 }
 
-fn integers<T: FromStr + Ord>(value: &Value) -> BTreeSet<T> {
-    let elements = value.array().unwrap_or_default();
-    elements.iter().filter_map(|v| v.integer().ok()).collect()
+fn integer<T: FromStr>(parser: &mut Parser<'_>, depth: u8) -> json::Result<Option<T>> {
+    parser.lenient(depth, Parser::integer::<_, 1>)
+}
+
+fn flag(parser: &mut Parser<'_>, depth: u8) -> json::Result<Option<bool>> {
+    parser.lenient(depth, Parser::boolean)
+}
+
+fn integers(parser: &mut Parser<'_>, depth: u8) -> json::Result<Option<BTreeSet<u16>>> {
+    parser.lenient(depth, |p| {
+        let mut set = BTreeSet::new();
+        p.array(|p| {
+            set.extend(integer::<u16>(p, depth + 1)?);
+            Ok(())
+        })?;
+        Ok(set)
+    })
 }
 
 impl RelayInformation {
@@ -315,9 +336,10 @@ impl RelayInformation {
     /// string `unit`. Members of the document that the type does not model go
     /// to `extra`; those inside `limitation`, `fees` or a fee are dropped.
     /// The error is for text that is not one JSON object, such as an HTML
-    /// page, an object with a repeated member name, nesting deeper than 32
-    /// levels, and an escaped surrogate without its pair, which a Rust string
-    /// cannot hold.
+    /// page, a document that repeats a member, nesting deeper than 32 levels,
+    /// and an escaped surrogate without its pair, which a Rust string cannot
+    /// hold. Inside `limitation`, `fees` or a fee, a repeated field is an
+    /// error too, while a repeated member that is dropped is not.
     ///
     /// ```
     /// use nostrwire::RelayInformation;
@@ -329,34 +351,51 @@ impl RelayInformation {
     /// assert_eq!(information.extra["posting_policy"].as_str(), r#""https://x""#);
     /// assert!(RelayInformation::from_json("<html></html>").is_err());
     /// ```
-    pub fn from_json(text: &str) -> Result<Self, ParseError> {
-        let members = json::members(text)?;
-        let field = |name: &str| members.get(name).map(|(value, _)| value);
-        let string_of = |name| field(name).and_then(string);
-        let key_of = |name| field(name).and_then(|v| unhex(v.string().ok()?));
-        Ok(Self {
-            name: string_of("name"),
-            description: string_of("description"),
-            banner: string_of("banner"),
-            icon: string_of("icon"),
-            pubkey: key_of("pubkey"),
-            self_pubkey: key_of("self"),
-            contact: string_of("contact"),
-            supported_nips: field("supported_nips").map(integers).unwrap_or_default(),
-            software: string_of("software"),
-            version: string_of("version"),
-            terms_of_service: string_of("terms_of_service"),
-            payments_url: string_of("payments_url"),
-            limitation: field("limitation")
-                .map(Limitation::from_value)
-                .unwrap_or_default(),
-            fees: field("fees").map(Fees::from_value).unwrap_or_default(),
-            extra: members
-                .iter()
-                .filter(|(name, _)| !FIELDS.contains(&name.as_ref()))
-                .map(|(name, (_, text))| (name.to_string(), RawJson(text.to_string())))
-                .collect(),
-        })
+    pub fn from_json(json: &str) -> Result<Self, ParseError> {
+        let mut parser = Parser::new(json);
+        parser.space();
+        if parser.peek(0) != Some(b'{') {
+            return Err(ParseError::Json("expected an object"));
+        }
+        let mut information = Self::default();
+        let mut seen = Seen::default();
+        parser.object(Parser::string, |p, name| {
+            let info = &mut information;
+            match &*name {
+                "name" => seen.set(0, &mut info.name, || text(p, 1)),
+                "description" => seen.set(1, &mut info.description, || text(p, 1)),
+                "banner" => seen.set(2, &mut info.banner, || text(p, 1)),
+                "icon" => seen.set(3, &mut info.icon, || text(p, 1)),
+                "pubkey" => seen.set(4, &mut info.pubkey, || p.lenient(1, read_hex)),
+                "self" => seen.set(5, &mut info.self_pubkey, || p.lenient(1, read_hex)),
+                "contact" => seen.set(6, &mut info.contact, || text(p, 1)),
+                "supported_nips" => seen.set(7, &mut info.supported_nips, || {
+                    Ok(integers(p, 1)?.unwrap_or_default())
+                }),
+                "software" => seen.set(8, &mut info.software, || text(p, 1)),
+                "version" => seen.set(9, &mut info.version, || text(p, 1)),
+                "terms_of_service" => seen.set(10, &mut info.terms_of_service, || text(p, 1)),
+                "payments_url" => seen.set(11, &mut info.payments_url, || text(p, 1)),
+                "limitation" => seen.set(12, &mut info.limitation, || {
+                    Ok(p.lenient(1, |p| Limitation::read(p, 1))?
+                        .unwrap_or_default())
+                }),
+                "fees" => seen.set(13, &mut info.fees, || {
+                    Ok(p.lenient(1, |p| Fees::read(p, 1))?.unwrap_or_default())
+                }),
+                // Like the other members, a repeated one is an error, rather
+                // than one of its values dropped without a word.
+                _ => {
+                    let value = RawJson(p.raw(1)?.to_owned());
+                    match info.extra.insert(name.into_owned(), value) {
+                        Some(_) => Err(json::DUPLICATE),
+                        None => Ok(()),
+                    }
+                }
+            }
+        })?;
+        parser.end()?;
+        Ok(information)
     }
 }
 
@@ -379,26 +418,40 @@ impl Limitation {
         object.close();
     }
 
-    fn from_value(value: &Value) -> Self {
-        let fields = value.object().ok();
-        let field = |name: &str| fields.and_then(|fields| fields.get(name));
-        let integer = |name| field(name).and_then(|v| v.integer().ok());
-        let flag = |name| field(name).and_then(|v| v.boolean().ok());
-        Self {
-            max_message_length: integer("max_message_length"),
-            max_subscriptions: integer("max_subscriptions"),
-            max_subid_length: integer("max_subid_length"),
-            max_limit: integer("max_limit"),
-            max_event_tags: integer("max_event_tags"),
-            max_content_length: integer("max_content_length"),
-            min_pow_difficulty: integer("min_pow_difficulty"),
-            auth_required: flag("auth_required"),
-            payment_required: flag("payment_required"),
-            restricted_writes: flag("restricted_writes"),
-            created_at_lower_limit: integer("created_at_lower_limit"),
-            created_at_upper_limit: integer("created_at_upper_limit"),
-            default_limit: integer("default_limit"),
-        }
+    fn read(parser: &mut Parser<'_>, depth: u8) -> json::Result<Self> {
+        let mut limitation = Self::default();
+        let mut seen = Seen::default();
+        let depth = depth + 1;
+        parser.object(Parser::string, |p, name| {
+            let l = &mut limitation;
+            match &*name {
+                "max_message_length" => {
+                    seen.set(0, &mut l.max_message_length, || integer(p, depth))
+                }
+                "max_subscriptions" => seen.set(1, &mut l.max_subscriptions, || integer(p, depth)),
+                "max_subid_length" => seen.set(2, &mut l.max_subid_length, || integer(p, depth)),
+                "max_limit" => seen.set(3, &mut l.max_limit, || integer(p, depth)),
+                "max_event_tags" => seen.set(4, &mut l.max_event_tags, || integer(p, depth)),
+                "max_content_length" => {
+                    seen.set(5, &mut l.max_content_length, || integer(p, depth))
+                }
+                "min_pow_difficulty" => {
+                    seen.set(6, &mut l.min_pow_difficulty, || integer(p, depth))
+                }
+                "auth_required" => seen.set(7, &mut l.auth_required, || flag(p, depth)),
+                "payment_required" => seen.set(8, &mut l.payment_required, || flag(p, depth)),
+                "restricted_writes" => seen.set(9, &mut l.restricted_writes, || flag(p, depth)),
+                "created_at_lower_limit" => {
+                    seen.set(10, &mut l.created_at_lower_limit, || integer(p, depth))
+                }
+                "created_at_upper_limit" => {
+                    seen.set(11, &mut l.created_at_upper_limit, || integer(p, depth))
+                }
+                "default_limit" => seen.set(12, &mut l.default_limit, || integer(p, depth)),
+                _ => p.skip_value(depth),
+            }
+        })?;
+        Ok(limitation)
     }
 }
 
@@ -426,20 +479,29 @@ impl Fees {
         object.close();
     }
 
-    fn from_value(value: &Value) -> Self {
-        let fields = value.object().ok();
-        let list = |name: &str| {
-            let fees = fields.and_then(|fields| fields.get(name)?.array().ok());
-            fees.unwrap_or_default()
-                .iter()
-                .filter_map(Fee::from_value)
-                .collect()
+    fn read(parser: &mut Parser<'_>, depth: u8) -> json::Result<Self> {
+        let mut fees = Self::default();
+        let mut seen = Seen::default();
+        let depth = depth + 1;
+        // The fees of the right shape in a list of the right type.
+        let list = |p: &mut Parser<'_>| -> json::Result<Vec<Fee>> {
+            let fees = |p: &mut Parser<'_>| {
+                let mut fees = Vec::new();
+                p.array(|p| {
+                    fees.extend(p.lenient(depth + 1, |p| Fee::read(p, depth + 1))?.flatten());
+                    Ok(())
+                })?;
+                Ok(fees)
+            };
+            Ok(p.lenient(depth, fees)?.unwrap_or_default())
         };
-        Self {
-            admission: list("admission"),
-            subscription: list("subscription"),
-            publication: list("publication"),
-        }
+        parser.object(Parser::string, |p, name| match &*name {
+            "admission" => seen.set(0, &mut fees.admission, || list(p)),
+            "subscription" => seen.set(1, &mut fees.subscription, || list(p)),
+            "publication" => seen.set(2, &mut fees.publication, || list(p)),
+            _ => p.skip_value(depth),
+        })?;
+        Ok(fees)
     }
 }
 
@@ -455,14 +517,24 @@ impl Fee {
         object.close();
     }
 
-    fn from_value(value: &Value) -> Option<Self> {
-        let fields = value.object().ok()?;
-        let field = |name: &str| fields.get(name);
-        Some(Self {
-            amount: field("amount")?.integer().ok()?,
-            unit: field("unit")?.string().ok()?.to_owned(),
-            period: field("period").and_then(|v| v.integer().ok()),
-            kinds: field("kinds").filter(|v| v.array().is_ok()).map(integers),
-        })
+    // A fee object nested at `depth`, or None without an `amount` and a
+    // `unit` of the right types.
+    fn read(parser: &mut Parser<'_>, depth: u8) -> json::Result<Option<Self>> {
+        let (mut amount, mut unit, mut period, mut kinds) = (None, None, None, None);
+        let mut seen = Seen::default();
+        let depth = depth + 1;
+        parser.object(Parser::string, |p, name| match &*name {
+            "amount" => seen.set(0, &mut amount, || integer(p, depth)),
+            "unit" => seen.set(1, &mut unit, || text(p, depth)),
+            "period" => seen.set(2, &mut period, || integer(p, depth)),
+            "kinds" => seen.set(3, &mut kinds, || integers(p, depth)),
+            _ => p.skip_value(depth),
+        })?;
+        Ok(amount.zip(unit).map(|(amount, unit)| Self {
+            amount,
+            unit,
+            period,
+            kinds,
+        }))
     }
 }

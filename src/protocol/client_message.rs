@@ -1,10 +1,9 @@
-use super::event::plain_event_message;
 use super::{
-    AuthEvent, Event, Filter, Filters, NegentropyMessage, RelayMessage, SubscriptionId, negentropy,
-    parse_hex,
+    AuthEvent, Event, Filter, Filters, NegentropyMessage, RelayMessage, SubscriptionId, read_hex,
+    read_negentropy, read_subscription,
 };
 use crate::crypto::write_hex;
-use crate::json::{self, Value, quote};
+use crate::json::{self, Parser, quote};
 use crate::prelude::*;
 use crate::{ParseError, Rejection};
 
@@ -68,8 +67,46 @@ fn invalid(error: ParseError) -> String {
     format!("invalid: {error}")
 }
 
-fn subscription(value: &Value) -> Result<SubscriptionId, Rejection> {
-    super::subscription(value).map_err(notice)
+fn rejected(id: [u8; 32], error: ParseError) -> Rejection {
+    Rejection {
+        error,
+        reply: RelayMessage::Ok {
+            id,
+            accepted: false,
+            message: invalid(error),
+            params: None,
+        },
+    }
+}
+
+fn neg_err(subscription: SubscriptionId, error: ParseError) -> Rejection {
+    Rejection {
+        error,
+        reply: RelayMessage::NegErr {
+            subscription,
+            message: invalid(error),
+            max_records: None,
+        },
+    }
+}
+
+// The ID of a rejected event, so a relay can answer it with OK: the first
+// "id" member of the event object at the start of `text`, when it is valid
+// hex and the object is the last element of a message that is otherwise JSON.
+fn rejected_event_id(text: &str) -> Option<[u8; 32]> {
+    let mut parser = Parser::new(text);
+    let mut id = None;
+    parser
+        .object(Parser::string, |p, key| match &*key {
+            "id" if id.is_none() => {
+                id = Some(read_hex(p)?);
+                Ok(())
+            }
+            _ => p.skip_value(2),
+        })
+        .ok()?;
+    parser.space();
+    (parser.take("]") && parser.end().is_ok()).then_some(id)?
 }
 
 impl ClientMessage {
@@ -184,96 +221,91 @@ impl ClientMessage {
     /// and the challenge and relay tags for this connection. A malformed
     /// message returns the [`ParseError`] together with the reply to send.
     pub fn parse(text: &str) -> Result<Self, Rejection> {
-        if let Some((_, event)) = plain_event_message(text, false) {
-            return Ok(Self::Event(event));
-        }
-        Self::parse_tree(text)
-    }
-
-    // Parsing through a JSON tree, for every message that is not a plain
-    // event.
-    pub(super) fn parse_tree(text: &str) -> Result<Self, Rejection> {
-        let root = json::parse(text).map_err(notice)?;
-        let (command, args) = root
-            .array()
-            .map_err(notice)?
-            .split_first()
-            .ok_or_else(|| shape("empty message"))?;
-        match (command.string().map_err(notice)?, args) {
-            (command @ ("EVENT" | "AUTH"), [value]) => Event::from_value(value)
-                .and_then(|event| match command {
-                    "EVENT" => Ok(Self::Event(event)),
-                    _ => Ok(Self::Auth(AuthEvent::try_from(event)?)),
-                })
-                .map_err(|error| {
-                    let id = value
-                        .object()
-                        .ok()
-                        .and_then(|o| o.get("id"))
-                        .and_then(|v| parse_hex(v).ok());
-                    match id {
-                        Some(id) => Rejection {
-                            error,
-                            reply: RelayMessage::Ok {
-                                id,
-                                accepted: false,
-                                message: invalid(error),
-                                params: None,
-                            },
-                        },
-                        None => notice(error),
+        // The first error is the one returned. Elements that the command
+        // takes are read in order, and a value stays UNREAD only when the
+        // message lacks its element, and then the shape is wrong.
+        const UNREAD: ParseError = ParseError::Shape("element not read");
+        let mut command = Err(ParseError::Shape("empty message"));
+        let mut len = 0;
+        let (mut event, mut event_text) = (Err(UNREAD), "");
+        let mut subscription = Err(UNREAD);
+        let mut filters = Vec::new();
+        let (mut filter, mut message) = (Err(UNREAD), Err(UNREAD));
+        let decoded = json::decode(text, |parser| {
+            parser.array(|p| {
+                match (len, command.as_deref()) {
+                    (0, _) => command = Ok(p.string()?),
+                    (1, Ok("EVENT" | "AUTH")) => {
+                        event_text = p.rest();
+                        event = Ok(Event::read(p, 1)?);
                     }
-                }),
-            (command @ ("REQ" | "COUNT"), [id, rest @ ..]) => {
-                let subscription = subscription(id)?;
-                let filters = rest
-                    .iter()
-                    .map(Filter::from_value)
-                    .collect::<json::Result<Filters>>();
-                match filters {
-                    Ok(filters) if command == "COUNT" => Ok(Self::Count {
-                        subscription,
-                        filters,
-                    }),
-                    Ok(filters) => Ok(Self::Req {
-                        subscription,
-                        filters,
-                    }),
-                    Err(error) => Err(Rejection {
-                        error,
-                        reply: RelayMessage::Closed {
-                            subscription,
-                            message: invalid(error),
-                            params: None,
-                        },
-                    }),
+                    (1, Ok(_)) => subscription = Ok(read_subscription(p)?),
+                    (2.., Ok("REQ" | "COUNT")) => filters.push(Filter::read(p, 1)?),
+                    (2, Ok("NEG-OPEN")) => filter = Ok(Filter::read(p, 1)?),
+                    (3, Ok("NEG-OPEN")) | (2, Ok("NEG-MSG")) => message = Ok(read_negentropy(p)?),
+                    _ => p.skip_value(1)?,
                 }
-            }
-            ("CLOSE", [id]) => subscription(id).map(Self::Close),
-            (command @ ("NEG-OPEN" | "NEG-MSG" | "NEG-CLOSE"), [id, rest @ ..]) => {
-                let subscription = subscription(id)?;
-                let invalid = |error| Rejection {
+                len += 1;
+                Ok(())
+            })
+        });
+        // A value that is invalid in a message that is otherwise JSON is
+        // answered for its event or subscription, when that is known.
+        if let Err(error) = decoded {
+            return Err(match (error, command.as_deref(), subscription) {
+                (ParseError::Json(_), ..) => notice(error),
+                (_, Ok("EVENT" | "AUTH"), _) => match rejected_event_id(event_text) {
+                    Some(id) => rejected(id, error),
+                    None => notice(error),
+                },
+                (_, Ok("REQ" | "COUNT"), Ok(subscription)) => Rejection {
                     error,
-                    reply: RelayMessage::NegErr {
-                        subscription: subscription.clone(),
+                    reply: RelayMessage::Closed {
+                        subscription,
                         message: invalid(error),
-                        max_records: None,
+                        params: None,
                     },
-                };
-                match (command, rest) {
-                    ("NEG-OPEN", [filter, msg]) => Ok(Self::NegOpen {
-                        filter: Filter::from_value(filter).map_err(invalid)?,
-                        message: negentropy(msg).map_err(invalid)?,
+                },
+                (_, Ok("NEG-OPEN" | "NEG-MSG"), Ok(subscription)) => neg_err(subscription, error),
+                _ => notice(error),
+            });
+        }
+        let command = command.map_err(notice)?;
+        match (&*command, len - 1) {
+            ("EVENT", 1) => Ok(Self::Event(event.map_err(notice)?)),
+            ("AUTH", 1) => {
+                let event = event.map_err(notice)?;
+                let id = event.id;
+                AuthEvent::try_from(event)
+                    .map(Self::Auth)
+                    .map_err(|error| rejected(id, error.into()))
+            }
+            ("REQ", 1..) => Ok(Self::Req {
+                subscription: subscription.map_err(notice)?,
+                filters: filters.into(),
+            }),
+            ("COUNT", 1..) => Ok(Self::Count {
+                subscription: subscription.map_err(notice)?,
+                filters: filters.into(),
+            }),
+            ("CLOSE", 1) => subscription.map(Self::Close).map_err(notice),
+            ("NEG-OPEN" | "NEG-MSG" | "NEG-CLOSE", args @ 1..) => {
+                let subscription = subscription.map_err(notice)?;
+                match (&*command, args) {
+                    ("NEG-OPEN", 3) => Ok(Self::NegOpen {
                         subscription,
+                        filter: filter.map_err(notice)?,
+                        message: message.map_err(notice)?,
                     }),
-                    ("NEG-MSG", [msg]) => Ok(Self::NegMsg {
-                        message: negentropy(msg).map_err(invalid)?,
+                    ("NEG-MSG", 2) => Ok(Self::NegMsg {
                         subscription,
+                        message: message.map_err(notice)?,
                     }),
-                    ("NEG-CLOSE", []) => Ok(Self::NegClose(subscription)),
-                    _ => Err(invalid(ParseError::Shape(
-                        "invalid Negentropy message shape",
-                    ))),
+                    ("NEG-CLOSE", 1) => Ok(Self::NegClose(subscription)),
+                    _ => Err(neg_err(
+                        subscription,
+                        ParseError::Shape("invalid Negentropy message shape"),
+                    )),
                 }
             }
             _ => Err(shape("unknown command or invalid message shape")),

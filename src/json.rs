@@ -1,56 +1,9 @@
 use crate::ParseError;
 use crate::prelude::*;
-use alloc::{borrow::Cow, collections::BTreeMap};
+use alloc::borrow::Cow;
 use core::fmt::Write;
 
 pub(crate) type Result<T> = core::result::Result<T, ParseError>;
-
-#[derive(Debug)]
-pub(crate) enum Value<'a> {
-    Null,
-    Bool(bool),
-    Number(&'a str),
-    String(Cow<'a, str>),
-    Array(Vec<Self>),
-    Object(BTreeMap<Cow<'a, str>, Self>),
-}
-
-impl<'a> Value<'a> {
-    pub(crate) fn string(&self) -> Result<&str> {
-        match self {
-            Self::String(s) => Ok(s),
-            _ => Err(ParseError::WrongType("a string")),
-        }
-    }
-
-    pub(crate) fn boolean(&self) -> Result<bool> {
-        match self {
-            Self::Bool(b) => Ok(*b),
-            _ => Err(ParseError::WrongType("a boolean")),
-        }
-    }
-
-    pub(crate) fn array(&self) -> Result<&[Self]> {
-        match self {
-            Self::Array(a) => Ok(a),
-            _ => Err(ParseError::WrongType("an array")),
-        }
-    }
-
-    pub(crate) fn object(&self) -> Result<&BTreeMap<Cow<'a, str>, Self>> {
-        match self {
-            Self::Object(o) => Ok(o),
-            _ => Err(ParseError::WrongType("an object")),
-        }
-    }
-
-    pub(crate) fn integer<T: core::str::FromStr>(&self) -> Result<T> {
-        match self {
-            Self::Number(s) => s.parse().map_err(|_| ParseError::InvalidInteger),
-            _ => Err(ParseError::WrongType("an integer")),
-        }
-    }
-}
 
 // Flags the special bytes of eight little-endian bytes: control characters,
 // quotes and backslashes. Subtracting sets the high bit of a byte below the
@@ -222,6 +175,11 @@ impl<'a> Parser<'a> {
         }
     }
 
+    // The text that is not read yet.
+    pub(crate) fn rest(&self) -> &'a str {
+        self.rest
+    }
+
     // The byte at `offset` of the rest of the text.
     pub(crate) fn peek(&self, offset: usize) -> Option<u8> {
         self.rest.as_bytes().get(offset).copied()
@@ -363,7 +321,7 @@ impl<'a> Parser<'a> {
     // A string, decoded only with DECODE and otherwise checked the same.
     fn read_string<const DECODE: bool>(&mut self) -> Result<Cow<'a, str>> {
         if !self.take("\"") {
-            return Err(ParseError::Json("expected a JSON string"));
+            return Err(self.wrong_type("a string"));
         }
         let (plain, rest) = split_plain(self.rest);
         self.rest = rest;
@@ -391,6 +349,17 @@ impl<'a> Parser<'a> {
         }
     }
 
+    // The error for a value that is not `expected`, or a syntax error when
+    // no JSON value starts here.
+    fn wrong_type(&self, expected: &'static str) -> ParseError {
+        match self.peek(0) {
+            Some(b'"' | b'[' | b'{' | b'-' | b'0'..=b'9' | b't' | b'f' | b'n') => {
+                ParseError::WrongType(expected)
+            }
+            _ => ParseError::Json("invalid JSON value"),
+        }
+    }
+
     fn digits(&mut self) -> Result<()> {
         let n = self.rest.bytes().take_while(u8::is_ascii_digit).count();
         if n == 0 {
@@ -400,7 +369,7 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    pub(crate) fn number(&mut self) -> Result<Value<'a>> {
+    pub(crate) fn number(&mut self) -> Result<&'a str> {
         let start = self.rest;
         self.take("-");
         if !self.take("0") {
@@ -415,11 +384,11 @@ impl<'a> Parser<'a> {
             }
             self.digits()?;
         }
-        Ok(Value::Number(&start[..start.len() - self.rest.len()]))
+        Ok(&start[..start.len() - self.rest.len()])
     }
 
-    // number and then Value::integer, with a number of exactly `DIGITS`
-    // digits, the usual width of the field, converted without the grammar.
+    // An integer, with a number of exactly `DIGITS` digits, the usual width of
+    // the field, converted without the grammar.
     pub(crate) fn integer<T: core::str::FromStr, const DIGITS: usize>(&mut self) -> Result<T> {
         let bytes = self.rest.as_bytes();
         if let Some(b',' | b'}' | b' ' | b'\n' | b'\r' | b'\t') = bytes.get(DIGITS)
@@ -430,7 +399,22 @@ impl<'a> Parser<'a> {
             self.rest = &self.rest[DIGITS..];
             return Ok(value);
         }
-        self.number()?.integer()
+        if !matches!(bytes.first(), Some(b'-' | b'0'..=b'9')) {
+            return Err(self.wrong_type("an integer"));
+        }
+        self.number()?
+            .parse()
+            .map_err(|_| ParseError::InvalidInteger)
+    }
+
+    pub(crate) fn boolean(&mut self) -> Result<bool> {
+        if self.take("true") {
+            Ok(true)
+        } else if self.take("false") {
+            Ok(false)
+        } else {
+            Err(self.wrong_type("a boolean"))
+        }
     }
 
     fn sequence(&mut self, end: &str, mut item: impl FnMut(&mut Self) -> Result<()>) -> Result<()> {
@@ -455,7 +439,7 @@ impl<'a> Parser<'a> {
     // consume it.
     pub(crate) fn array(&mut self, element: impl FnMut(&mut Self) -> Result<()>) -> Result<()> {
         if !self.take("[") {
-            return Err(ParseError::Json("expected an array"));
+            return Err(self.wrong_type("an array"));
         }
         self.sequence("]", element)
     }
@@ -468,9 +452,14 @@ impl<'a> Parser<'a> {
         mut field: impl FnMut(&mut Self, Cow<'a, str>) -> Result<()>,
     ) -> Result<()> {
         if !self.take("{") {
-            return Err(ParseError::Json("expected an object"));
+            return Err(self.wrong_type("an object"));
         }
         self.sequence("}", |p| {
+            // A key that is not a string is a syntax error, where a value
+            // that is not a string has the wrong type.
+            if p.peek(0) != Some(b'"') {
+                return Err(ParseError::Json("expected a JSON string"));
+            }
             let key = key(p)?;
             p.space();
             if !p.take(":") {
@@ -481,8 +470,8 @@ impl<'a> Parser<'a> {
         })
     }
 
-    // Checks a value as value does, without building it. Objects of more than
-    // eight members fail too, for value to decide.
+    // Checks a value, nested at `depth`, without decoding it. Its objects may
+    // repeat a member name, since nothing reads them.
     pub(crate) fn skip_value(&mut self, depth: u8) -> Result<()> {
         if depth > 32 {
             return Err(ParseError::Json("nesting limit exceeded"));
@@ -491,95 +480,97 @@ impl<'a> Parser<'a> {
         match self.rest.as_bytes().first() {
             Some(b'"') => self.read_string::<false>().map(drop),
             Some(b'[') => self.array(|p| p.skip_value(depth + 1)),
-            Some(b'{') => {
-                let mut keys = Vec::new();
-                self.object(Self::string, |p, key| {
-                    if keys.len() == 8 || keys.contains(&key) {
-                        return Err(ParseError::Json("object to check in a tree"));
-                    }
-                    keys.push(key);
-                    p.skip_value(depth + 1)
-                })
-            }
-            _ => self.value(depth).map(drop),
-        }
-    }
-
-    // A value, as value reads it, and its text as written.
-    fn value_and_text(&mut self, depth: u8) -> Result<(Value<'a>, &'a str)> {
-        self.space();
-        let start = self.rest;
-        let value = self.value(depth)?;
-        Ok((value, &start[..start.len() - self.rest.len()]))
-    }
-
-    pub(crate) fn value(&mut self, depth: u8) -> Result<Value<'a>> {
-        if depth > 32 {
-            return Err(ParseError::Json("nesting limit exceeded"));
-        }
-        self.space();
-        match self.rest.as_bytes().first() {
-            Some(b'"') => self.string().map(Value::String),
-            Some(b'[') => {
-                let mut elements = Vec::new();
-                self.array(|p| {
-                    elements.push(p.value(depth + 1)?);
-                    Ok(())
-                })?;
-                Ok(Value::Array(elements))
-            }
-            Some(b'{') => {
-                let mut fields = BTreeMap::new();
-                self.object(Self::string, |p, key| {
-                    if fields.insert(key, p.value(depth + 1)?).is_some() {
-                        return Err(ParseError::Json("duplicate object key"));
-                    }
-                    Ok(())
-                })?;
-                Ok(Value::Object(fields))
-            }
-            Some(b'-' | b'0'..=b'9') => self.number(),
-            _ if self.take("null") => Ok(Value::Null),
-            _ if self.take("false") => Ok(Value::Bool(false)),
-            _ if self.take("true") => Ok(Value::Bool(true)),
+            Some(b'{') => self.object(Self::read_string::<false>, |p, _| p.skip_value(depth + 1)),
+            Some(b'-' | b'0'..=b'9') => self.number().map(drop),
+            _ if self.take("null") || self.take("false") || self.take("true") => Ok(()),
             _ => Err(ParseError::Json("invalid JSON value")),
         }
     }
+
+    // The text of a value, nested at `depth`, checked as skip_value does.
+    pub(crate) fn raw(&mut self, depth: u8) -> Result<&'a str> {
+        self.space();
+        let start = self.rest;
+        self.skip_value(depth)?;
+        Ok(&start[..start.len() - self.rest.len()])
+    }
+
+    // Reads a value nested at `depth` with `read`, for the fields that a spec
+    // has readers ignore when malformed. A value that is JSON but that `read`
+    // rejects is checked again from its start as skip_value does, since
+    // `read` may have stopped anywhere in it, and reads as None.
+    pub(crate) fn lenient<T>(
+        &mut self,
+        depth: u8,
+        read: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<Option<T>> {
+        let start = self.rest;
+        match read(self) {
+            Ok(value) => Ok(Some(value)),
+            Err(ParseError::Json(reason)) => Err(ParseError::Json(reason)),
+            Err(_) => {
+                self.rest = start;
+                self.skip_value(depth).map(|()| None)
+            }
+        }
+    }
+
+    // The elements of an array, each read with `element`.
+    pub(crate) fn collect<T, C: Default + Extend<T>>(
+        &mut self,
+        mut element: impl FnMut(&mut Self) -> Result<T>,
+    ) -> Result<C> {
+        let mut items = C::default();
+        self.array(|p| {
+            items.extend([element(p)?]);
+            Ok(())
+        })?;
+        Ok(items)
+    }
 }
 
-pub(crate) fn parse(input: &str) -> Result<Value<'_>> {
-    let mut parser = Parser::new(input);
-    let value = parser.value(0)?;
+// Decodes `text`, one JSON value, with `read`.
+pub(crate) fn decode<'a, T>(
+    text: &'a str,
+    read: impl FnOnce(&mut Parser<'a>) -> Result<T>,
+) -> Result<T> {
+    let mut parser = Parser::new(text);
+    parser.space();
+    let value = read(&mut parser)?;
     parser.end()?;
     Ok(value)
 }
 
-/// Object members by name, each value with its text as written.
-pub(crate) type Members<'a> = BTreeMap<Cow<'a, str>, (Value<'a>, &'a str)>;
+pub(crate) const DUPLICATE: ParseError = ParseError::Json("duplicate object key");
 
-/// The members of a top-level JSON object, for callers that keep some of them
-/// as text. It accepts and rejects what [`parse`] does for an object.
-pub(crate) fn members(input: &str) -> Result<Members<'_>> {
-    let mut parser = Parser::new(input);
-    let mut members = BTreeMap::new();
-    parser.space();
-    parser.object(Parser::string, |p, name| {
-        if members.insert(name, p.value_and_text(1)?).is_some() {
-            return Err(ParseError::Json("duplicate object key"));
+// The members of an object that a decoder reads, by index, as it reads them.
+// A second one with the same index is a repeated member, rejected because
+// JSON does not say which value counts. Repeats of skipped members pass.
+#[derive(Default)]
+pub(crate) struct Seen(u64);
+
+impl Seen {
+    pub(crate) fn insert(&mut self, member: u32) -> Result<()> {
+        let bit = 1 << member;
+        if self.0 & bit != 0 {
+            return Err(DUPLICATE);
         }
+        self.0 |= bit;
         Ok(())
-    })?;
-    parser.end()?;
-    Ok(members)
-}
+    }
 
-/// One JSON value without surrounding whitespace, checked as the value of a
-/// member that [`members`] reads, so nested one level deeper than alone.
-pub(crate) fn member_text(input: &str) -> Result<&str> {
-    let mut parser = Parser::new(input);
-    let (_, text) = parser.value_and_text(1)?;
-    parser.end()?;
-    Ok(text)
+    // Stores the value of member `index`, read with `read` unless the member
+    // was read before.
+    pub(crate) fn set<T>(
+        &mut self,
+        index: u32,
+        field: &mut T,
+        read: impl FnOnce() -> Result<T>,
+    ) -> Result<()> {
+        self.insert(index)?;
+        *field = read()?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -589,13 +580,10 @@ mod tests {
     #[test]
     fn strings_roundtrip() {
         let input = r#""日本語\ud83d\ude80と\/\b\f\n\r\t\u0001\\\"終""#;
-        let decoded = parse(input).unwrap();
-        assert_eq!(
-            decoded.string().unwrap(),
-            "日本語🚀と/\u{8}\u{c}\n\r\t\x01\\\"終"
-        );
+        let decoded = Parser::new(input).string().unwrap();
+        assert_eq!(decoded, "日本語🚀と/\u{8}\u{c}\n\r\t\x01\\\"終");
         let mut encoded = String::new();
-        quote(&mut encoded, decoded.string().unwrap());
+        quote(&mut encoded, &decoded);
         assert_eq!(encoded, r#""日本語🚀と/\b\f\n\r\t\u0001\\\"終""#);
     }
 
@@ -754,11 +742,12 @@ mod tests {
 
     #[test]
     fn rejects_invalid_json() {
+        let check = |text: &str| decode(text, |p| p.skip_value(0));
         for text in [
             "[0,]",
             "[,0]",
-            r#"{"k":1,"k":2}"#,
-            r#"{"k":1,"\u006b":2}"#,
+            r#"{"k":1,}"#,
+            "{1:2}",
             "01",
             "1.",
             "1e+",
@@ -768,8 +757,11 @@ mod tests {
             r#""\ud800\u0041""#,
             "\"line\n\"",
         ] {
-            assert!(parse(text).is_err(), "{text}");
+            assert!(check(text).is_err(), "{text}");
         }
-        assert!(parse(&"[".repeat(100)).is_err());
+        // Values nest 32 levels below the top one.
+        let nested = |depth: usize| format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+        assert_eq!(check(&nested(33)), Ok(()));
+        assert!(check(&nested(34)).is_err());
     }
 }

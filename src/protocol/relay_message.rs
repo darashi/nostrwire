@@ -1,11 +1,10 @@
-use super::event::plain_event_message;
 use super::{
-    Event, NegentropyMessage, SubscriptionId, negentropy, parse_hex, string, subscription,
-    write_strings,
+    Event, NegentropyMessage, SubscriptionId, read_hex, read_negentropy, read_string,
+    read_subscription, write_strings,
 };
 use crate::ParseError;
 use crate::crypto::{Hex, unhex_bytes, write_hex};
-use crate::json::{self, Value, quote};
+use crate::json::{self, Parser, Seen, quote};
 use crate::prelude::*;
 use alloc::sync::Arc;
 use core::fmt::Write;
@@ -186,91 +185,101 @@ impl RelayMessage {
     /// `EOSE` does not: hints that are not strings are dropped, a list that is
     /// not an array reads as `None`, and elements after the list are ignored.
     pub fn parse(text: &str) -> Result<Self, ParseError> {
-        if let Some((Some(subscription), event)) = plain_event_message(text, true) {
-            return Ok(Self::Event {
-                subscription,
-                event: Arc::new(event),
-            });
-        }
-        Self::parse_tree(text)
-    }
-
-    // Parsing through a JSON tree, for every message that is not a plain
-    // event.
-    pub(super) fn parse_tree(text: &str) -> Result<Self, ParseError> {
-        let root = json::parse(text)?;
-        let (command, args) = root
-            .array()?
-            .split_first()
-            .ok_or(ParseError::Shape("empty message"))?;
-        let optional = |rest: &[Value]| rest.first().map(string).transpose();
-        Ok(match (command.string()?, args) {
-            ("EVENT", [id, event]) => Self::Event {
-                subscription: subscription(id)?,
-                event: Arc::new(Event::from_value(event)?),
+        // An element stays UNREAD only when the message lacks it, and then
+        // the shape is wrong.
+        const UNREAD: ParseError = ParseError::Shape("element not read");
+        let mut command = Err(ParseError::Shape("empty message"));
+        let mut len = 0;
+        let (mut subscription, mut event) = (Err(UNREAD), Err(UNREAD));
+        let (mut id, mut accepted, mut message) = (Err(UNREAD), Err(UNREAD), Err(UNREAD));
+        let (mut params, mut hints, mut max_records) = (None, None, None);
+        let (mut count, mut negentropy) = (Err(UNREAD), Err(UNREAD));
+        json::decode(text, |parser| {
+            parser.array(|p| {
+                match (len, command.as_deref()) {
+                    (0, _) => command = Ok(p.string()?),
+                    (1, Ok("EVENT" | "EOSE" | "CLOSED" | "COUNT" | "NEG-MSG" | "NEG-ERR")) => {
+                        subscription = Ok(read_subscription(p)?);
+                    }
+                    (2, Ok("EVENT")) => event = Ok(Event::read(p, 1)?),
+                    (1, Ok("OK")) => id = Ok(read_hex(p)?),
+                    (2, Ok("OK")) => accepted = Ok(p.boolean()?),
+                    (3, Ok("OK")) | (2, Ok("CLOSED" | "NEG-ERR")) | (1, Ok("NOTICE" | "AUTH")) => {
+                        message = Ok(read_string(p)?);
+                    }
+                    (4, Ok("OK")) | (3, Ok("CLOSED")) => params = Some(read_string(p)?),
+                    // NIP-67 has clients ignore unknown hints, and a malformed
+                    // hint list must not cost the client its end of stored
+                    // events.
+                    (2, Ok("EOSE")) => {
+                        hints = p.lenient(1, |p| {
+                            let mut hints = Vec::new();
+                            p.array(|p| {
+                                hints.extend(p.lenient(2, read_string)?);
+                                Ok(())
+                            })?;
+                            Ok(hints)
+                        })?;
+                    }
+                    (2, Ok("COUNT")) => count = Ok(read_count(p)?),
+                    (2, Ok("NEG-MSG")) => negentropy = Ok(read_negentropy(p)?),
+                    // NIP-77 leaves the type open: a number, or a decimal
+                    // string like the stringified parameters of NIP-01.
+                    (3, Ok("NEG-ERR")) => {
+                        max_records = Some(match p.peek(0) {
+                            Some(b'"') => p
+                                .string()?
+                                .parse()
+                                .map_err(|_| ParseError::InvalidInteger)?,
+                            _ => p.integer::<_, 1>()?,
+                        });
+                    }
+                    _ => p.skip_value(1)?,
+                }
+                len += 1;
+                Ok(())
+            })
+        })?;
+        let command = command?;
+        Ok(match (&*command, len - 1) {
+            ("EVENT", 2) => Self::Event {
+                subscription: subscription?,
+                event: Arc::new(event?),
             },
-            ("OK", [id, accepted, message, params @ ..]) if params.len() <= 1 => Self::Ok {
-                id: parse_hex(id)?,
-                accepted: accepted.boolean()?,
-                message: string(message)?,
-                params: optional(params)?,
+            ("OK", 3 | 4) => Self::Ok {
+                id: id?,
+                accepted: accepted?,
+                message: message?,
+                params,
             },
-            // NIP-67 has clients ignore unknown hints, and a malformed hint
-            // list must not cost the client its end of stored events.
-            ("EOSE", [id, rest @ ..]) => Self::Eose {
-                subscription: subscription(id)?,
-                hints: rest
-                    .first()
-                    .and_then(|hints| hints.array().ok())
-                    .map(|hints| {
-                        hints
-                            .iter()
-                            .filter_map(|hint| hint.string().ok().map(str::to_owned))
-                            .collect()
-                    }),
+            ("EOSE", 1..) => Self::Eose {
+                subscription: subscription?,
+                hints,
             },
-            ("CLOSED", [id, message, params @ ..]) if params.len() <= 1 => Self::Closed {
-                subscription: subscription(id)?,
-                message: string(message)?,
-                params: optional(params)?,
+            ("CLOSED", 2 | 3) => Self::Closed {
+                subscription: subscription?,
+                message: message?,
+                params,
             },
-            ("NOTICE", [message]) => Self::Notice(string(message)?),
-            ("AUTH", [challenge]) => Self::Auth(string(challenge)?),
-            ("COUNT", [id, result]) => {
-                let fields = result.object()?;
+            ("NOTICE", 1) => Self::Notice(message?),
+            ("AUTH", 1) => Self::Auth(message?),
+            ("COUNT", 2) => {
+                let (count, approximate, hll) = count?;
                 Self::Count {
-                    subscription: subscription(id)?,
-                    count: fields
-                        .get("count")
-                        .ok_or(ParseError::Shape("expected a count"))?
-                        .integer()?,
-                    approximate: fields.get("approximate").map(Value::boolean).transpose()?,
-                    hll: fields
-                        .get("hll")
-                        .map(|hll| {
-                            unhex_bytes(hll.string()?)
-                                .and_then(|registers| registers.try_into().ok())
-                                .ok_or(ParseError::InvalidHll)
-                        })
-                        .transpose()?,
+                    subscription: subscription?,
+                    count,
+                    approximate,
+                    hll,
                 }
             }
-            ("NEG-MSG", [id, message]) => Self::NegMsg {
-                subscription: subscription(id)?,
-                message: negentropy(message)?,
+            ("NEG-MSG", 2) => Self::NegMsg {
+                subscription: subscription?,
+                message: negentropy?,
             },
-            ("NEG-ERR", [id, message, rest @ ..]) if rest.len() <= 1 => Self::NegErr {
-                subscription: subscription(id)?,
-                message: string(message)?,
-                // NIP-77 leaves the type open: a number, or a decimal string
-                // like the stringified parameters of NIP-01.
-                max_records: rest
-                    .first()
-                    .map(|max| match max.string() {
-                        Ok(text) => text.parse().map_err(|_| ParseError::InvalidInteger),
-                        Err(_) => max.integer(),
-                    })
-                    .transpose()?,
+            ("NEG-ERR", 2 | 3) => Self::NegErr {
+                subscription: subscription?,
+                message: message?,
+                max_records,
             },
             _ => {
                 return Err(ParseError::Shape(
@@ -378,6 +387,27 @@ impl RelayMessage {
         out.push(']');
         out
     }
+}
+
+// The members of a COUNT result object: the count, approximate and hll.
+type CountResult = (u64, Option<bool>, Option<Box<[u8; 256]>>);
+
+fn read_count(parser: &mut Parser<'_>) -> json::Result<CountResult> {
+    let (mut count, mut approximate, mut hll) = (None, None, None);
+    let mut seen = Seen::default();
+    parser.object(Parser::string, |p, name| match &*name {
+        "count" => seen.set(0, &mut count, || p.integer::<_, 1>().map(Some)),
+        "approximate" => seen.set(1, &mut approximate, || p.boolean().map(Some)),
+        "hll" => seen.set(2, &mut hll, || {
+            unhex_bytes(&p.string()?)
+                .and_then(|registers| registers.try_into().ok())
+                .ok_or(ParseError::InvalidHll)
+                .map(Some)
+        }),
+        _ => p.skip_value(2),
+    })?;
+    let count = count.ok_or(ParseError::Shape("expected a count"))?;
+    Ok((count, approximate, hll))
 }
 
 fn write_reason(out: &mut String, message: &str, params: Option<&str>) {

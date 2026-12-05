@@ -87,10 +87,9 @@ pub enum Received {
     /// A malformed or unknown relay message. The connection stays open.
     ///
     /// For [`Connection::information_request`], the body of the 200
-    /// response, which is not one JSON object, such as an HTML page, an
-    /// object with a repeated member name, one nested too deep or one with an
-    /// escaped surrogate without its pair. Close the
-    /// socket.
+    /// response, which is not one JSON object, such as an HTML page, a
+    /// document that repeats a member, one nested too deep or one with an
+    /// escaped surrogate without its pair. Close the socket.
     Invalid {
         /// What is wrong with the message.
         error: ParseError,

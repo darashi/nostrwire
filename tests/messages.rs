@@ -346,7 +346,7 @@ fn malformed_relay_messages_name_the_problem() {
             ParseError::WrongType("a boolean"),
         ),
         (r#"["NEG-MSG","s",""]"#, ParseError::EmptyNegentropyMessage),
-        (r#"["EVENT","s",{}]"#, ParseError::MissingField("tags")),
+        (r#"["EVENT","s",{}]"#, ParseError::MissingField("id")),
     ] {
         assert_eq!(RelayMessage::parse(text), Err(expected), "{text}");
     }
@@ -588,4 +588,120 @@ fn kind_classes_at_nip_01_boundaries() {
     for (kind, class) in table {
         assert_eq!(KindClass::of(kind), class, "kind {kind}");
     }
+}
+
+#[test]
+fn a_repeated_member_is_an_error_only_where_it_is_read() {
+    let event = event(0);
+    let json = event.to_json();
+    let repeated = ParseError::Json("duplicate object key");
+    let rejected = Err(Rejection {
+        error: repeated,
+        reply: RelayMessage::notice("duplicate object key"),
+    });
+    // A member that a decoder reads may appear once.
+    let twice = json.replacen('{', r#"{"kind":1,"#, 1);
+    assert_eq!(Event::from_json(&twice), Err(repeated));
+    let message = format!(r#"["EVENT",{twice}]"#);
+    assert_eq!(ClientMessage::parse(&message), rejected);
+    let req = r#"["REQ","s",{"kinds":[1],"kinds":[2]}]"#;
+    assert_eq!(ClientMessage::parse(req), rejected);
+    let count = r#"["COUNT","s",{"count":1,"count":2}]"#;
+    assert_eq!(RelayMessage::parse(count), Err(repeated));
+    // Other members are skipped, however often they appear.
+    let unknown = json.replacen('{', r#"{"x":1,"x":{"a":[2],"a":3},"#, 1);
+    assert_eq!(Event::from_json(&unknown), Ok(event.clone()));
+    let message = format!(r#"["EVENT",{unknown}]"#);
+    assert_eq!(
+        ClientMessage::parse(&message),
+        Ok(ClientMessage::Event(event))
+    );
+    let req = r##"["REQ","s",{"#ab":1,"#ab":2,"kinds":[1]}]"##;
+    let filter = Filter {
+        kinds: Some([1].into()),
+        ..Filter::default()
+    };
+    assert_eq!(
+        ClientMessage::parse(req),
+        Ok(ClientMessage::req(sid("s"), filter))
+    );
+    let count = r#"["COUNT","s",{"count":1,"x":0,"x":0}]"#;
+    assert_eq!(
+        RelayMessage::parse(count),
+        Ok(RelayMessage::count(sid("s"), 1))
+    );
+}
+
+#[test]
+fn an_invalid_filter_is_closed_and_unreadable_json_is_a_notice() {
+    assert_eq!(
+        ClientMessage::parse(r#"["REQ","s",{},{"kinds":1}]"#),
+        Err(Rejection {
+            error: ParseError::WrongType("an array"),
+            reply: RelayMessage::closed(sid("s"), "invalid: expected an array"),
+        })
+    );
+    // A repeat or a syntax error makes the message unreadable, so the reply
+    // is a NOTICE.
+    for (text, reason) in [
+        (
+            r#"["REQ","s",{"kinds":[1]},{"limit":1,"limit":2}]"#,
+            "duplicate object key",
+        ),
+        (
+            r#"["REQ","s",{"kinds":[1]},{"limit":1}"#,
+            "expected a comma",
+        ),
+    ] {
+        assert_eq!(
+            ClientMessage::parse(text),
+            Err(Rejection {
+                error: ParseError::Json(reason),
+                reply: RelayMessage::notice(reason),
+            }),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn an_invalid_event_is_answered_with_its_id_wherever_the_id_is() {
+    let event = event(0);
+    let json = event.to_json();
+    let kind = format!(r#","kind":{}"#, event.kind);
+    // An invalid member before the ID, and one after it.
+    for text in [
+        json.replacen(&kind, "", 1)
+            .replacen('{', r#"{"kind":"1","#, 1),
+        json.replacen(&kind, r#","kind":-1"#, 1),
+    ] {
+        let message = format!(r#"["EVENT",{text}]"#);
+        let Err(Rejection { reply, .. }) = ClientMessage::parse(&message) else {
+            panic!("{text}")
+        };
+        assert!(
+            matches!(reply, RelayMessage::Ok { id, accepted: false, .. } if id == event.id),
+            "{text}"
+        );
+        // A message with another element, or that is not JSON after the
+        // event, has the wrong shape, so the reply is a NOTICE.
+        for message in [
+            format!(r#"["EVENT",{text},1]"#),
+            format!(r#"["EVENT",{text}"#),
+        ] {
+            let Err(Rejection { reply, .. }) = ClientMessage::parse(&message) else {
+                panic!("{message}")
+            };
+            assert!(matches!(reply, RelayMessage::Notice(_)), "{message}");
+        }
+    }
+    // Without a valid ID the reply is a NOTICE.
+    let text = json.replacen(r#""id":""#, r#""id":"x"#, 1);
+    assert_eq!(
+        ClientMessage::parse(&format!(r#"["EVENT",{text}]"#)),
+        Err(Rejection {
+            error: ParseError::InvalidHex,
+            reply: RelayMessage::notice("invalid lowercase hex or length"),
+        })
+    );
 }

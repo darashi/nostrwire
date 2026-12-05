@@ -246,6 +246,26 @@ fn text_that_is_not_a_json_object_is_an_error() {
     }
 }
 
+#[test]
+fn a_repeated_member_is_an_error_where_it_is_kept() {
+    let repeated = Err(ParseError::Json("duplicate object key"));
+    // Members of the document are kept, unknown ones as written in extra.
+    for text in [
+        r#"{"name":"a","name":"b"}"#,
+        r#"{"x":1,"x":1}"#,
+        r#"{"limitation":{"max_limit":1,"max_limit":2}}"#,
+        r#"{"fees":{"admission":[{"amount":1,"amount":1,"unit":"sats"}]}}"#,
+    ] {
+        assert_eq!(RelayInformation::from_json(text), repeated, "{text}");
+    }
+    // Unknown members inside limitation, fees or a fee are dropped, and a
+    // value kept as written may repeat a member inside.
+    let text = r#"{"limitation":{"x":1,"x":2,"max_limit":5},"y":{"a":1,"a":2}}"#;
+    let information = RelayInformation::from_json(text).unwrap();
+    assert_eq!(information.limitation.max_limit, Some(5));
+    assert_eq!(information.extra["y"].as_str(), r#"{"a":1,"a":2}"#);
+}
+
 fn every_field() -> RelayInformation {
     RelayInformation {
         name: Some("Every \"field\"".into()),

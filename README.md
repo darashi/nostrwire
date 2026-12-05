@@ -191,7 +191,7 @@ To read a relay's NIP-11 document before connecting, or instead, create one `nos
 | `nostrwire::client::Received` | Application action |
 | --- | --- |
 | `Information { information, headers }` | The relay's `RelayInformation`, which `relay::information_response` serves. Close the socket. |
-| `Invalid { error, text }` | The relay answered 200 with a body `text` that is not one JSON object, such as an HTML page, an object with a repeated member name, one nested deeper than 32 levels, or one with an escaped surrogate without its pair, which a Rust string cannot hold. The `ParseError` names the problem. Close the socket. |
+| `Invalid { error, text }` | The relay answered 200 with a body `text` that is not one JSON object, such as an HTML page, a document that repeats a member, one nested deeper than 32 levels, or one with an escaped surrogate without its pair, which a Rust string cannot hold. The `ParseError` names the problem. Close the socket. |
 | `Refused { status, headers }` | The relay answered with a final HTTP status other than 200, such as 404 or a redirect with a `location` header. Close the socket. Interim 1xx responses before it are skipped. |
 | `Failed { error, .. }` | The response is malformed, EOF cut it short, or it has a `Content-Encoding` other than `identity`, which nostrwire does not decode. A body larger than `max_message_bytes` fails with `error.code` 1009. Close the socket. |
 
