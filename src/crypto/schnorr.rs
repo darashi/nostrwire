@@ -45,22 +45,6 @@ impl Field {
     const ZERO: Self = Self([0; 4]);
     const ONE: Self = Self([1, 0, 0, 0]);
 
-    fn reduce(mut low: Words, mut high: u64) -> Self {
-        while high != 0 {
-            let mut carry = u128::from(high) * u128::from(FOLD);
-            for word in &mut low {
-                carry += u128::from(*word);
-                *word = carry as u64;
-                carry >>= 64;
-            }
-            high = carry as u64;
-        }
-        if cmp(low, P).is_ge() {
-            low = subtract(low, P).0;
-        }
-        Self(low)
-    }
-
     // Reduces any 512-bit value. Folding the high half twice leaves a value
     // below 2^256 + 2^67. Whether that carried past 2^256 or is at least p,
     // adding FOLD modulo 2^256 subtracts p once.
@@ -130,29 +114,41 @@ impl Field {
     }
 }
 
+// Add and Sub reduce without branching. Their reductions turn on
+// a carry or borrow past 2^256, which for elements near p is about as likely
+// as not, so as branches they mispredicted about half the time and made
+// verifying signatures by many keys about a sixth slower.
 impl Add for Field {
     type Output = Self;
     fn add(self, rhs: Self) -> Self {
-        let mut out = [0; 4];
+        let mut sum = [0; 4];
         let mut carry = 0u128;
-        for (i, word) in out.iter_mut().enumerate() {
+        for (i, word) in sum.iter_mut().enumerate() {
             carry += u128::from(self.0[i]) + u128::from(rhs.0[i]);
             *word = carry as u64;
             carry >>= 64;
         }
-        Self::reduce(out, carry as u64)
+        // The sum is below 2p. Adding FOLD modulo 2^256 subtracts p, which
+        // is due when the sum carried or the addition carries.
+        let mut reduced = [0; 4];
+        let mut fold_carry = u128::from(FOLD);
+        for (word, sum) in reduced.iter_mut().zip(sum) {
+            fold_carry += u128::from(sum);
+            *word = fold_carry as u64;
+            fold_carry >>= 64;
+        }
+        let mask = 0u64.wrapping_sub((carry | fold_carry) as u64);
+        Self(core::array::from_fn(|i| reduced[i] & mask | sum[i] & !mask))
     }
 }
 
 impl Sub for Field {
     type Output = Self;
     fn sub(self, rhs: Self) -> Self {
+        // Subtracting FOLD modulo 2^256 adds p back after a borrow.
         let (diff, borrowed) = subtract(self.0, rhs.0);
-        if borrowed {
-            Self(subtract(diff, [FOLD, 0, 0, 0]).0)
-        } else {
-            Self(diff)
-        }
+        let fold = u64::from(borrowed).wrapping_mul(FOLD);
+        Self(subtract(diff, [fold, 0, 0, 0]).0)
     }
 }
 
@@ -832,7 +828,20 @@ mod tests {
             *word = carry as u64;
             carry >>= 64;
         }
-        Field::reduce(low, carry as u64)
+        let mut high = carry as u64;
+        while high != 0 {
+            let mut carry = u128::from(high) * u128::from(FOLD);
+            for word in &mut low {
+                carry += u128::from(*word);
+                *word = carry as u64;
+                carry >>= 64;
+            }
+            high = carry as u64;
+        }
+        if cmp(low, P).is_ge() {
+            low = subtract(low, P).0;
+        }
+        Field(low)
     }
 
     // Elements near 0, near p and with high limbs set, plus pseudo-random ones.
@@ -868,6 +877,23 @@ mod tests {
                 let reduced = a * b;
                 assert!(reduced == reference_reduce_wide(product(a.0, b.0)));
                 assert!(cmp(reduced.0, P).is_lt());
+            }
+        }
+    }
+
+    // The branchless reductions of Add and Sub against the reference reduction
+    // of the plain sum, and against each other.
+    #[test]
+    fn addition_and_subtraction_match_the_reference_reduction() {
+        let samples = field_samples();
+        for &a in &samples {
+            for &b in &samples {
+                let sum = a + b;
+                assert!(sum == reference_reduce_wide(wide_add(widen(a.0), widen(b.0))));
+                assert!(cmp(sum.0, P).is_lt());
+                let difference = a - b;
+                assert!(cmp(difference.0, P).is_lt());
+                assert!(difference + b == a);
             }
         }
     }

@@ -126,7 +126,15 @@ fn main() {
             _ => panic!("expected a signed event"),
         })
         .collect();
-    let mut signed = events.iter().cycle();
+    // Events signed by 256 distinct keys with libsecp256k1. Cycling through a
+    // few signatures lets the branch predictor learn their data-dependent
+    // branches, which made verification look about a quarter faster than
+    // over real events by thousands of keys.
+    let signed: Vec<_> = include_str!("../tests/data/signed-by-many-keys.jsonl")
+        .lines()
+        .map(|line| Event::from_json(line).unwrap())
+        .collect();
+    let mut signed = signed.iter().cycle();
     measure("event/verify/signed", || {
         assert_eq!(black_box(signed.next().unwrap()).verify(), Ok(()));
     });
