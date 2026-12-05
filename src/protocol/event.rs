@@ -125,7 +125,10 @@ impl UnsignedEvent {
     }
 
     /// The event ID: the SHA-256 of the canonical NIP-01 serialization, which
-    /// is the 32-byte message to sign with BIP-340.
+    /// is the 32-byte message to sign with BIP-340. Control characters that
+    /// NIP-01 gives no short escape for are written as `\u00XX` with
+    /// lowercase hex, as JSON requires and JSON.stringify does, rather than
+    /// verbatim as NIP-01 says, which would not be valid JSON.
     pub fn id(&self) -> [u8; 32] {
         event_id(
             &self.pubkey,
@@ -479,7 +482,8 @@ impl Event {
         })
     }
 
-    /// Hash the canonical NIP-01 serialization of the signed fields.
+    /// Hash the canonical NIP-01 serialization of the signed fields, escaping
+    /// control characters as [`UnsignedEvent::id`] describes.
     pub fn computed_id(&self) -> [u8; 32] {
         event_id(
             &self.pubkey,

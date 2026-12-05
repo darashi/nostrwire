@@ -244,7 +244,7 @@ Every message must go through the connection's one encoder, and every frame it r
 
 nostrwire parses events, computes their IDs, verifies their signatures and matches them against filters, all of which use only public data. It does not handle private keys, because signing code must not leak the key through timing, and that takes a dedicated, audited implementation. To publish or authenticate, build an `UnsignedEvent` and sign it elsewhere.
 
-With a library built for secret keys, sign `unsigned.id()` with BIP-340 and pass the signature to `unsigned.sign(sig)`. It returns the `Event` only when the signature is valid for the event's public key, so a wrong key or a changed field fails here rather than at the relay. `UnsignedEvent::auth` builds the kind-22242 event that answers a NIP-42 challenge.
+With a library built for secret keys, sign `unsigned.id()` with BIP-340 and pass the signature to `unsigned.sign(sig)`. It returns the `Event` only when the signature is valid for the event's public key, so a wrong key or a changed field fails here rather than at the relay. The ID escapes control characters that NIP-01 gives no short escape for as `\u00XX`, as JSON.stringify does, because NIP-01's verbatim rule would not produce valid JSON. `UnsignedEvent::auth` builds the kind-22242 event that answers a NIP-42 challenge.
 
 ```rust
 use nostrwire::{AuthEvent, ClientMessage, UnsignedEvent};
