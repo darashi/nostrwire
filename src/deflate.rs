@@ -247,6 +247,9 @@ fn codes(
 pub(crate) struct Inflater {
     window: Vec<u8>,
     keep_window: bool,
+    // The fixed Huffman codes, built on the first fixed block rather than
+    // for each one, which a peer could repeat to waste CPU.
+    fixed: Option<Box<(Huffman, Huffman)>>,
 }
 
 impl Inflater {
@@ -255,6 +258,7 @@ impl Inflater {
         Self {
             window: Vec::new(),
             keep_window,
+            fixed: None,
         }
     }
 
@@ -288,8 +292,9 @@ impl Inflater {
                     }
                 }
                 1 => {
-                    let (literals, distances) = fixed();
-                    codes(&mut bits, &mut out, limit, &literals, &distances)?;
+                    let (literals, distances) =
+                        &**self.fixed.get_or_insert_with(|| Box::new(fixed()));
+                    codes(&mut bits, &mut out, limit, literals, distances)?;
                 }
                 2 => {
                     let (literals, distances) = dynamic(&mut bits)?;
