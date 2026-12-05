@@ -1,4 +1,4 @@
-# nostrwire
+# nostrwire: Sans-I/O Nostr wire protocol for relays and clients
 
 nostrwire converts between socket bytes and Nostr messages, for relays and for clients. It is Sans-I/O: the application owns the socket, the threads and the clock, and nostrwire only turns bytes into typed messages and messages into bytes.
 

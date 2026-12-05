@@ -3,6 +3,7 @@ name = "nostrwire"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
+description = "Sans-I/O Nostr wire protocol for relays and clients"
 license = "MIT"
 
 [dependencies]
