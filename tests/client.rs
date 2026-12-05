@@ -330,7 +330,11 @@ fn ping_pong_in_both_directions() {
         panic!("expected a Pong");
     };
     assert_eq!(pong, &[0x8a, 1, b'c']);
-    assert!(client_feed(&mut client, pong).is_empty());
+    // The client hands the Pong payload back for matching against its Ping.
+    let [client::Received::Pong(payload)] = &client_feed(&mut client, pong)[..] else {
+        panic!("expected the Pong payload");
+    };
+    assert_eq!(payload, b"c");
     // The client answers the relay's Ping with a masked Pong.
     let [client::Received::Write(pong)] =
         &client_feed(&mut client, &to_client.ping(b"r").unwrap())[..]
@@ -338,7 +342,10 @@ fn ping_pong_in_both_directions() {
         panic!("expected a Pong");
     };
     assert_eq!(pong[..2], [0x8a, 0x81]);
-    assert!(relay_feed(&mut relay, pong).is_empty());
+    let [relay::Received::Pong(payload)] = &relay_feed(&mut relay, pong)[..] else {
+        panic!("expected the Pong payload");
+    };
+    assert_eq!(payload, b"r");
     assert!(to_relay.ping(&[0; 126]).is_err());
     assert!(to_client.ping(&[0; 126]).is_err());
 }

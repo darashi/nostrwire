@@ -10,7 +10,7 @@ enum Message {
     // A text message after reassembly, decompression and UTF-8 validation.
     Text(String),
     Ping(Vec<u8>),
-    Pong,
+    Pong(Vec<u8>),
     // Empty, or a status code followed by a UTF-8 reason.
     Close(Vec<u8>),
 }
@@ -135,7 +135,7 @@ impl Frames {
                     return Ok(Some(Message::Close(data)));
                 }
                 OPCODE_PING => return Ok(Some(Message::Ping(data))),
-                OPCODE_PONG => return Ok(Some(Message::Pong)),
+                OPCODE_PONG => return Ok(Some(Message::Pong(data))),
                 0 => {
                     let (message, _) = self.fragmented.as_mut().unwrap();
                     message.extend_from_slice(&data);
@@ -172,6 +172,8 @@ pub(crate) enum Event {
     Text(String),
     /// Write these bytes (a Pong) and continue.
     Write(Vec<u8>),
+    /// A Pong with its payload, for matching against a Ping sent earlier.
+    Pong(Vec<u8>),
     /// Write these bytes (a Close echo, or nothing after our own Close) and close.
     WriteAndClose(Vec<u8>),
     /// Write the Close frame, or nothing after our own Close, and close.
@@ -212,33 +214,31 @@ impl Session {
     }
 
     pub(crate) fn receive(&mut self, input: &mut &[u8], max: usize) -> Option<Event> {
-        loop {
-            return Some(match self.frames.receive(input, max) {
-                Ok(None) => return None,
-                Ok(Some(Message::Text(text))) => Event::Text(text),
-                Ok(Some(Message::Ping(payload))) => Event::Write(
-                    self.framer
-                        .control(OPCODE_PONG, &payload)
-                        .expect("validated Ping payload"),
-                ),
-                Ok(Some(Message::Pong)) => continue,
-                Ok(Some(Message::Close(_))) if self.close_sent => Event::WriteAndClose(Vec::new()),
-                Ok(Some(Message::Close(payload))) => Event::WriteAndClose(
-                    self.framer
-                        .control(OPCODE_CLOSE, &payload)
-                        .expect("validated Close payload"),
-                ),
-                // A second Close frame would break RFC 6455 section 5.5.1.
-                Err(error) if self.close_sent => Event::Failed(error, Vec::new()),
-                Err(error) => {
-                    let bytes = self
-                        .framer
-                        .control(OPCODE_CLOSE, &error.code.to_be_bytes())
-                        .expect("valid error code");
-                    Event::Failed(error, bytes)
-                }
-            });
-        }
+        Some(match self.frames.receive(input, max) {
+            Ok(None) => return None,
+            Ok(Some(Message::Text(text))) => Event::Text(text),
+            Ok(Some(Message::Ping(payload))) => Event::Write(
+                self.framer
+                    .control(OPCODE_PONG, &payload)
+                    .expect("validated Ping payload"),
+            ),
+            Ok(Some(Message::Pong(payload))) => Event::Pong(payload),
+            Ok(Some(Message::Close(_))) if self.close_sent => Event::WriteAndClose(Vec::new()),
+            Ok(Some(Message::Close(payload))) => Event::WriteAndClose(
+                self.framer
+                    .control(OPCODE_CLOSE, &payload)
+                    .expect("validated Close payload"),
+            ),
+            // A second Close frame would break RFC 6455 section 5.5.1.
+            Err(error) if self.close_sent => Event::Failed(error, Vec::new()),
+            Err(error) => {
+                let bytes = self
+                    .framer
+                    .control(OPCODE_CLOSE, &error.code.to_be_bytes())
+                    .expect("valid error code");
+                Event::Failed(error, bytes)
+            }
+        })
     }
 
     /// Encode a Close frame and remember it, so the peer's reply is not echoed.

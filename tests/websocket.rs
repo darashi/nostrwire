@@ -68,6 +68,7 @@ fn socket_bytes_to_client_message_and_relay_message_to_socket_bytes() {
     }
     let [
         Received::Write(pong),
+        Received::Pong(payload),
         Received::Message {
             message:
                 ClientMessage::Req {
@@ -95,6 +96,7 @@ fn socket_bytes_to_client_message_and_relay_message_to_socket_bytes() {
         panic!("unexpected messages: {received:?}");
     };
     assert_eq!(pong, b"\x8a\x02hi");
+    assert_eq!(payload, b"pong");
     assert_eq!(subscription, "notes");
     assert_eq!(filters.len(), 1);
     assert_eq!(filters[0].limit, Some(0));

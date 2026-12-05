@@ -77,6 +77,7 @@ Create one `nostrwire::relay::Connection::default()` per client socket.
 | `Opened { response, headers, path, encoder }` | Write the HTTP upgrade response, then continue. The headers include proxy fields such as `x-forwarded-for`. From now on, encode outgoing messages with `encoder`. |
 | `HttpRequest { method, headers, path, default_response }` | For an ordinary request without a body, write an HTTP response, then close the socket. When `relay::is_information_request(&method, &headers)` holds, the request is a NIP-11 `GET` or `HEAD` with `Accept: application/nostr+json`: write `relay::information_response(&method, &information)`, which serves a `RelayInformation` as JSON. Otherwise write the default response or choose one using the method and headers. The default answers `GET` with a short text, `HEAD` with the same headers and no body, a CORS preflight (`OPTIONS`) with 204, and other methods with 405. The NIP-11 response and the default `GET`, `HEAD` and `OPTIONS` responses carry the `Access-Control-Allow-Origin`, `Access-Control-Allow-Methods` and `Access-Control-Allow-Headers` headers that NIP-11 requires, allowing any origin. |
 | `Write(bytes)` | Write these bytes (a Pong), then continue. |
+| `Pong(payload)` | The peer sent a Pong. Match `payload` against a Ping you sent with `encoder.ping(payload)` to track liveness. Nothing needs to be written. |
 | `WriteAndClose(bytes)` | Write these bytes (an HTTP error or the echo of the client's Close), then close the socket. The bytes are empty when the client answers a Close you sent. |
 | `Failed { error, bytes }` | The client broke the WebSocket protocol. Write the Close frame in `bytes`, which carries `error.code`, then close the socket. The bytes are empty when you already sent a Close. |
 
@@ -143,6 +144,7 @@ The `seed` is 32 secret random bytes, fresh for each connection. A client must m
 | `Opened { headers, encoder }` | The relay accepted the upgrade. From now on, encode outgoing messages with `encoder`. |
 | `Refused { status, headers }` | The relay answered with a final HTTP status other than 101, such as 404 or a redirect with a `location` header. Close the socket. Interim 1xx responses before it, such as 103 Early Hints, are skipped. |
 | `Write(bytes)` | Write these bytes (a Pong), then continue. |
+| `Pong(payload)` | The peer sent a Pong. Match `payload` against a Ping you sent with `encoder.ping(payload)` to track liveness. Nothing needs to be written. |
 | `WriteAndClose(bytes)` | Write these bytes (the echo of the relay's Close). Then shut down the socket's write side, read until EOF or a timeout, and close the socket, so the relay closes the TCP connection first (RFC 6455 section 7.1.1). The bytes are empty when the relay answers a Close you sent. |
 | `Failed { error, bytes }` | The relay broke the WebSocket protocol. Write `bytes`, then close the socket as for `WriteAndClose`. The bytes are empty when you already sent a Close. For an invalid upgrade response, such as a wrong `Sec-WebSocket-Accept` or an extension the client did not offer, `bytes` is empty and `error.code` is 1002. |
 

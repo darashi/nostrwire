@@ -106,6 +106,10 @@ pub enum Received {
     },
     /// Write these bytes (a Pong) and continue.
     Write(Vec<u8>),
+    /// A Pong from the peer, carrying its payload, such as the answer to a
+    /// Ping from [`Encoder::ping`] or an unsolicited heartbeat. Nothing needs
+    /// to be written.
+    Pong(Vec<u8>),
     /// Write these bytes (the echo of the relay's Close), then let the relay
     /// close the TCP connection first, as RFC 6455 section 7.1.1 asks: shut
     /// down the write side of the socket, read until EOF or a timeout, and
@@ -496,6 +500,7 @@ impl Connection {
                         Err(error) => Received::Invalid { error, text },
                     },
                     Event::Write(bytes) => Received::Write(bytes),
+                    Event::Pong(payload) => Received::Pong(payload),
                     Event::WriteAndClose(bytes) => Received::WriteAndClose(bytes),
                     Event::Failed(error, bytes) => Received::Failed { error, bytes },
                 })

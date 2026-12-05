@@ -118,6 +118,10 @@ pub enum Received {
     },
     /// Write these bytes (a Pong) and continue.
     Write(Vec<u8>),
+    /// A Pong from the peer, carrying its payload, such as the answer to a
+    /// Ping from [`Encoder::ping`] or an unsolicited heartbeat. Nothing needs
+    /// to be written.
+    Pong(Vec<u8>),
     /// Write these bytes (an HTTP error or the echo of the client's Close)
     /// and close the socket. The bytes are empty when the client answered a
     /// Close sent with [`Connection::close`].
@@ -354,6 +358,7 @@ impl Connection {
                         Err(Rejection { error, reply }) => Received::Invalid { reply, error, text },
                     },
                     Event::Write(bytes) => Received::Write(bytes),
+                    Event::Pong(payload) => Received::Pong(payload),
                     Event::WriteAndClose(bytes) => Received::WriteAndClose(bytes),
                     Event::Failed(error, bytes) => Received::Failed { error, bytes },
                 })
