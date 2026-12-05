@@ -8,6 +8,8 @@ nostrwire converts between socket bytes and Nostr messages, for relays and for c
 - Makes malformed messages unrepresentable: an empty or overlong subscription ID, a malformed ID or key and an empty tag cannot be built, so nostrwire parses every message it encodes. Free text is not checked: an `OK` or `CLOSED` message needs the machine-readable prefix that NIP-01 requires, and the `#e` and `#p` values of a filter need the lowercase hex it requires.
 - Does not handle private keys. You sign events with a signer of your choice.
 
+Expect breaking changes. The API changes whenever a better design turns up, with no promise of stability, on the assumption that callers, with the help of AI coding tools, can follow each change.
+
 ## How it works
 
 Both roles work the same way. Create one connection per socket. Pass bytes read from the socket as a slice (`&[u8]`) to `connection.receive(&mut input)`. The connection handles the HTTP upgrade and reassembles WebSocket frames into Nostr messages. Each call returns at most one result and advances `input` past the consumed bytes. Handle the result, then call again with the remaining slice until the method returns `None`. The connection keeps partial headers and frames between reads.
