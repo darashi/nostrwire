@@ -1,5 +1,8 @@
 # nostrwire: Sans-I/O Nostr wire protocol for relays and clients
 
+> [!WARNING]
+> **Expect breaking changes.** The API changes whenever a better design turns up, with no promise of stability, on the assumption that callers, with the help of AI coding tools, can follow each change.
+
 nostrwire converts between socket bytes and Nostr messages, for relays and for clients. It is Sans-I/O: the application owns the socket, the threads and the clock, and nostrwire only turns bytes into typed messages and messages into bytes.
 
 - `no_std`: uses only `core` and `alloc`, with no dependencies and no `unsafe` code. Builds for `wasm32-unknown-unknown` and for bare-metal targets with atomic compare-and-swap, such as `riscv32imac-unknown-none-elf`. Requires Rust 1.88.
@@ -7,8 +10,6 @@ nostrwire converts between socket bytes and Nostr messages, for relays and for c
 - Covers NIP-01 messages, filters and filter matching, BIP-340 signature verification, and NIPs 11, 42, 45, 50, 67 and 77.
 - Makes malformed messages unrepresentable: an empty or overlong subscription ID, a malformed ID or key and an empty tag cannot be built, so nostrwire parses every message it encodes. Free text is not checked: an `OK` or `CLOSED` message needs the machine-readable prefix that NIP-01 requires, and the `#e` and `#p` values of a filter need the lowercase hex it requires.
 - Does not handle private keys. You sign events with a signer of your choice.
-
-Expect breaking changes. The API changes whenever a better design turns up, with no promise of stability, on the assumption that callers, with the help of AI coding tools, can follow each change.
 
 ## How it works
 

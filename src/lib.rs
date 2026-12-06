@@ -1,6 +1,10 @@
 //! Sans-I/O Nostr over WebSocket for both ends of a connection, using only
 //! `core` and `alloc`.
 //!
+//! **Expect breaking changes.** The API changes whenever a better design
+//! turns up, with no promise of stability, on the assumption that callers,
+//! with the help of AI coding tools, can follow each change.
+//!
 //! A relay passes bytes read from a client socket to
 //! [`relay::Connection::receive`] and handles each [`ClientMessage`]. A client
 //! writes [`client::Connection::request`], passes bytes read from the relay
