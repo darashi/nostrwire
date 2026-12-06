@@ -84,6 +84,24 @@ impl<T> Deref for SortedSet<T> {
     }
 }
 
+/// The values in ascending order, moved out without cloning.
+///
+/// ```
+/// use nostrwire::SortedSet;
+///
+/// let values = SortedSet::from(["b".to_owned(), "a".to_owned()]);
+/// let owned: Vec<String> = values.into_iter().collect();
+/// assert_eq!(owned, ["a", "b"]);
+/// ```
+impl<T> IntoIterator for SortedSet<T> {
+    type Item = T;
+    type IntoIter = alloc::vec::IntoIter<T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_vec().into_iter()
+    }
+}
+
 impl<'a, T> IntoIterator for &'a SortedSet<T> {
     type Item = &'a T;
     type IntoIter = core::slice::Iter<'a, T>;
