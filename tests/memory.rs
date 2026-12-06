@@ -116,6 +116,25 @@ fn decoding_allocates_a_small_multiple_of_the_message() {
             ),
         ),
         (
+            "REQ of 1000 filters with one tag",
+            format!(r#"["REQ","s",{}]"#, [r##"{"#t":[""]}"##; 1000].join(",")),
+        ),
+        (
+            "REQ of filters with every tag letter",
+            repeat(
+                r#"["REQ","s","#,
+                &format!(
+                    "{{{}}},",
+                    ('a'..='z')
+                        .chain('A'..='Z')
+                        .map(|c| format!(r##""#{c}":[""]"##))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ),
+                "]",
+            ),
+        ),
+        (
             "EVENT of one-element tags",
             repeat(
                 &format!(r#"["EVENT",{event_head}"content":"","tags":["#),
