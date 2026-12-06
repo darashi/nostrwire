@@ -287,7 +287,7 @@ When using a WebSocket implementation that handles text messages, use the JSON f
 
 `KindClass::of(event.kind)` classifies a kind as NIP-01 does: `Regular`, `Replaceable`, `Ephemeral` or `Addressable`. nostrwire treats the kinds that NIP-01 leaves undefined as regular, as relays do.
 
-`nostrwire::hex::encode` and `nostrwire::hex::decode::<32>` convert IDs, public keys and signatures to and from the lowercase hex that NIP-01 requires.
+`nostrwire::hex::encode` and `nostrwire::hex::decode::<32>` convert IDs, public keys and signatures to and from the lowercase hex that NIP-01 requires. `nostrwire::sha256` hashes other data, such as a file for a NIP-94 `x` tag, without the SHA extensions that the `sha2` crate uses where the processor has them.
 
 ## Protocol extensions
 

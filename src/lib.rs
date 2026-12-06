@@ -53,6 +53,7 @@ mod prelude {
     pub(crate) use alloc::{format, vec};
 }
 
+pub use crypto::sha256;
 pub use error::{ParseError, Rejection};
 pub use protocol::{
     AuthEvent, ClientMessage, Event, Fee, Fees, Filter, Filters, InvalidSignature, KindClass,

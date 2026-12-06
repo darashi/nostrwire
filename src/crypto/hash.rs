@@ -20,7 +20,19 @@ fn load_words(words: &mut [u32], block: &[u8]) {
     }
 }
 
-pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
+/// The SHA-256 digest of `data`, as event IDs use and as NIP-94 `x` tags
+/// and other hashes in Nostr carry. It is a portable implementation without
+/// SHA extensions, so the `sha2` crate is several times faster on processors
+/// that have them, for hashing much data.
+///
+/// ```
+/// let digest = nostrwire::sha256(b"abc");
+/// assert_eq!(
+///     nostrwire::hex::encode(&digest),
+///     "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+/// );
+/// ```
+pub fn sha256(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
