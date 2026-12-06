@@ -279,7 +279,7 @@ A NIP-07 or NIP-46 signer takes `unsigned.to_json()` and returns the signed even
 
 ## Messages without a WebSocket
 
-When using a WebSocket implementation that handles text messages, use the JSON functions directly. A relay uses `ClientMessage::parse` and `RelayMessage::to_json`. For a malformed message, `ClientMessage::parse` returns a `Rejection` with the `ParseError` and the `reply` to send. A client uses `ClientMessage::to_json` and `RelayMessage::parse`. Parsing checks the message structure. Use `Event::verify` to verify the event ID and BIP-340 signature. `Event::from_json` returns a `ParseError` whose variants name the problem and whose text fits after an `invalid: ` prefix.
+When using a WebSocket implementation that handles text messages, use the JSON functions directly. A relay uses `ClientMessage::parse` and `RelayMessage::to_json`. For a malformed message, `ClientMessage::parse` returns a `Rejection` with the `ParseError` and the `reply` to send. A client uses `ClientMessage::to_json` and `RelayMessage::parse`. Parsing checks the message structure. Use `Event::verify` to verify the event ID and BIP-340 signature. To verify an event held in another form, such as a database record, without building an `Event`, compare its ID with `event_id` of its signed fields, which is `None` when a tag is empty, and then call `verify_signature`. `Event::from_json` returns a `ParseError` whose variants name the problem and whose text fits after an `invalid: ` prefix.
 
 ## Match events and IDs
 

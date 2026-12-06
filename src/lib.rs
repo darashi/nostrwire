@@ -57,7 +57,8 @@ pub use error::{ParseError, Rejection};
 pub use protocol::{
     AuthEvent, ClientMessage, Event, Fee, Fees, Filter, Filters, InvalidSignature, KindClass,
     Limitation, NegentropyMessage, NotAuthEvent, RawJson, RelayInformation, RelayMessage,
-    SortedSet, SubscriptionId, Tag, TagName, UnsignedEvent, VerifyError,
+    SortedSet, SubscriptionId, Tag, TagName, UnsignedEvent, VerifyError, event_id,
+    verify_signature,
 };
 
 #[cfg(doctest)]

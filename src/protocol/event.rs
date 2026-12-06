@@ -132,6 +132,7 @@ impl UnsignedEvent {
             &self.tags,
             &self.content,
         )
+        .expect("a Tag is never empty")
     }
 
     /// Attach a BIP-340 signature of [`UnsignedEvent::id`]. It returns the
@@ -139,7 +140,7 @@ impl UnsignedEvent {
     /// wrong key or a changed field is caught here rather than by the relay.
     pub fn sign(self, sig: [u8; 64]) -> Result<Event, InvalidSignature> {
         let id = self.id();
-        if !verify(&self.pubkey, &id, &sig) {
+        if !verify_signature(&self.pubkey, &id, &sig) {
             return Err(InvalidSignature(self));
         }
         let Self {
@@ -419,19 +420,65 @@ impl Deref for Tag {
     }
 }
 
-fn event_id(
+impl<'a> IntoIterator for &'a Tag {
+    type Item = &'a String;
+    type IntoIter = core::slice::Iter<'a, String>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+/// The ID of an event with these signed fields, as [`Event::computed_id`]
+/// and [`UnsignedEvent::id`] compute it, from fields held in any form: each
+/// tag is a sequence of strings. With [`verify_signature`] it verifies an
+/// event stored in another form without building an [`Event`]. It returns
+/// `None` when a tag has no elements, which NIP-01 does not allow and a
+/// [`Tag`] cannot hold, so an event that verifies this way can always be
+/// built as an [`Event`].
+///
+/// ```
+/// use nostrwire::{event_id, verify_signature};
+///
+/// # let line = include_str!("../../tests/data/events.jsonl").lines().next().unwrap();
+/// # let nostrwire::ClientMessage::Event(event) = nostrwire::ClientMessage::parse(line).unwrap() else { panic!() };
+/// let tags: Vec<Vec<&str>> = event.tags.iter()
+///     .map(|tag| tag.iter().map(String::as_str).collect())
+///     .collect();
+/// let id = event_id(&event.pubkey, event.created_at, event.kind, &tags, &event.content);
+/// assert_eq!(id, Some(event.id));
+/// assert!(verify_signature(&event.pubkey, &event.id, &event.sig));
+///
+/// let empty: [[&str; 0]; 1] = [[]];
+/// assert_eq!(event_id(&event.pubkey, event.created_at, event.kind, empty, ""), None);
+/// ```
+pub fn event_id<Tags>(
     pubkey: &[u8; 32],
     created_at: i64,
     kind: u16,
-    tags: &[Tag],
+    tags: Tags,
     content: &str,
-) -> [u8; 32] {
+) -> Option<[u8; 32]>
+where
+    Tags: IntoIterator,
+    Tags::Item: IntoIterator,
+    <Tags::Item as IntoIterator>::Item: AsRef<str>,
+{
     let mut out = format!("[0,\"{}\",{created_at},{kind},", Hex(pubkey));
-    write_tags(&mut out, tags);
+    if !write_tags(&mut out, tags) {
+        return None;
+    }
     out.push(',');
     quote(&mut out, content);
     out.push(']');
-    sha256(out.as_bytes())
+    Some(sha256(out.as_bytes()))
+}
+
+/// Whether `sig` is a valid BIP-340 signature of the event ID `id` by
+/// `pubkey`. It checks the signature only: compare `id` with [`event_id`]
+/// of the signed fields first, as [`Event::verify`] does.
+pub fn verify_signature(pubkey: &[u8; 32], id: &[u8; 32], sig: &[u8; 64]) -> bool {
+    verify(pubkey, id, sig)
 }
 
 // A tag array. Its name is usually one letter and its values often 64 hex
@@ -449,15 +496,23 @@ fn read_tag(parser: &mut Parser<'_>) -> json::Result<Tag> {
     Tag::try_from(elements)
 }
 
-fn write_tags(out: &mut String, tags: &[Tag]) {
+// Write the tags as a JSON array and say whether none was empty.
+fn write_tags<Tags>(out: &mut String, tags: Tags) -> bool
+where
+    Tags: IntoIterator,
+    Tags::Item: IntoIterator,
+    <Tags::Item as IntoIterator>::Item: AsRef<str>,
+{
     out.push('[');
-    for (i, tag) in tags.iter().enumerate() {
+    let mut none_empty = true;
+    for (i, tag) in tags.into_iter().enumerate() {
         if i != 0 {
             out.push(',');
         }
-        write_strings(out, tag.iter());
+        none_empty &= write_strings(out, tag);
     }
     out.push(']');
+    none_empty
 }
 
 impl Event {
@@ -471,6 +526,7 @@ impl Event {
             &self.tags,
             &self.content,
         )
+        .expect("a Tag is never empty")
     }
 
     /// Check that the ID matches the content and the signature is valid for
@@ -479,7 +535,7 @@ impl Event {
         if self.computed_id() != self.id {
             return Err(VerifyError::IdMismatch);
         }
-        if !verify(&self.pubkey, &self.id, &self.sig) {
+        if !verify_signature(&self.pubkey, &self.id, &self.sig) {
             return Err(VerifyError::BadSignature);
         }
         Ok(())
