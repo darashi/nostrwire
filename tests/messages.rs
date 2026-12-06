@@ -1,6 +1,6 @@
 use nostrwire::{
     AuthEvent, ClientMessage, Event, Filter, Filters, KindClass, NegentropyMessage, ParseError,
-    Rejection, RelayMessage, SubscriptionId, Tag, TagName, UnsignedEvent,
+    Rejection, RelayMessage, SortedSet, SubscriptionId, Tag, TagName, UnsignedEvent,
 };
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -54,11 +54,11 @@ fn full_filter() -> Filter {
     filter
         .tags
         .insert(tag("e"), [nostrwire::hex::encode(&note.id)].into());
-    filter.tags.insert(tag("p"), BTreeSet::new());
+    filter.tags.insert(tag("p"), SortedSet::default());
     filter
         .tags
         .insert(tag("t"), ["rust".into(), "a\"b".into()].into());
-    filter.tags.insert(tag("E"), BTreeSet::new());
+    filter.tags.insert(tag("E"), SortedSet::default());
     filter.since = Some(-5);
     filter.until = Some(1_700_000_000);
     filter.limit = Some(0);
@@ -167,7 +167,7 @@ fn tag_conditions_encode_in_letter_order() {
         filter.tags.insert(tag(name), [name.to_owned()].into());
     }
     filter.tags.insert(tag("e"), ["01".repeat(32)].into());
-    filter.tags.insert(tag("p"), BTreeSet::new());
+    filter.tags.insert(tag("p"), SortedSet::default());
     let json = filter.to_json();
     assert_eq!(
         json,
@@ -177,6 +177,29 @@ fn tag_conditions_encode_in_letter_order() {
         )
     );
     assert_eq!(Filter::from_json(&json), Ok(filter));
+}
+
+// Every count up to 300, so the search ends on every side of every value,
+// for strings searched by `&str` and for kinds.
+#[test]
+fn sorted_sets_contain_exactly_what_they_were_given() {
+    for count in 0..300 {
+        let given: Vec<String> = (0..count).map(|i| format!("{:03}", 2 * i + 1)).collect();
+        let values: SortedSet<String> = given.iter().rev().cloned().chain(given.clone()).collect();
+        assert_eq!(*values, given[..]);
+        let given: Vec<u16> = (0..count).map(|i| 2 * i + 1).collect();
+        let kinds: SortedSet<u16> = given.iter().rev().chain(&given).copied().collect();
+        assert_eq!(*kinds, given[..]);
+        for i in 0..=2 * count {
+            let member = i % 2 == 1;
+            assert_eq!(
+                values.contains(format!("{i:03}").as_str()),
+                member,
+                "{i} of {count}"
+            );
+            assert_eq!(kinds.contains(&i), member, "kind {i} of {count}");
+        }
+    }
 }
 
 #[test]
@@ -206,7 +229,7 @@ fn e_and_p_values_are_strings_from_the_wild() {
     ] {
         let json = format!(r##"{{"#{name}":["{value}"]}}"##);
         let parsed = Filter::from_json(&json).unwrap();
-        assert_eq!(parsed.tags[&tag(name)], BTreeSet::from([value.to_owned()]));
+        assert_eq!(*parsed.tags[&tag(name)], [value]);
         assert_eq!(parsed.to_json(), json);
         let req = format!(r#"["REQ","q",{json}]"#);
         assert!(

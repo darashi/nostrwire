@@ -1,9 +1,9 @@
-use super::{Event, read_hex, read_string, write_strings};
+use super::{Event, SortedSet, read_hex, read_string, write_strings};
 use crate::ParseError;
 use crate::crypto::Hex;
 use crate::json::{self, Parser, Seen, quote};
 use crate::prelude::*;
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
 use core::fmt::{self, Write};
 use core::ops::Deref;
 
@@ -13,15 +13,15 @@ use core::ops::Deref;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Filter {
     /// Event IDs to accept.
-    pub ids: Option<BTreeSet<[u8; 32]>>,
+    pub ids: Option<SortedSet<[u8; 32]>>,
     /// Author public keys to accept.
-    pub authors: Option<BTreeSet<[u8; 32]>>,
+    pub authors: Option<SortedSet<[u8; 32]>>,
     /// Kinds to accept.
-    pub kinds: Option<BTreeSet<u16>>,
+    pub kinds: Option<SortedSet<u16>>,
     /// Single-letter tag names to accepted values, written as `#x` fields.
     /// The values of `#e` and `#p` are strings too, compared as written, so a
     /// filter from the wild parses even when they are not lowercase hex.
-    pub tags: BTreeMap<TagName, BTreeSet<String>>,
+    pub tags: BTreeMap<TagName, SortedSet<String>>,
     /// Earliest accepted created_at, inclusive.
     pub since: Option<i64>,
     /// Latest accepted created_at, inclusive.
@@ -264,7 +264,7 @@ impl Filter {
             quote(out, name);
             out.push(':');
         };
-        let hex_list = |out: &mut String, set: &BTreeSet<[u8; 32]>| {
+        let hex_list = |out: &mut String, set: &SortedSet<[u8; 32]>| {
             out.push('[');
             for (i, bytes) in set.iter().enumerate() {
                 if i != 0 {
@@ -322,13 +322,18 @@ impl Filter {
         let mut filter = Self::default();
         let mut seen = Seen::default();
         let depth = depth + 1;
+        let keys = |p: &mut Parser<'_>| {
+            let keys: Vec<[u8; 32]> = p.collect(read_hex)?;
+            Ok(Some(keys.into()))
+        };
         parser.object(Parser::string, |p, name| {
             let f = &mut filter;
             match &*name {
-                "ids" => seen.set(0, &mut f.ids, || p.collect(read_hex).map(Some)),
-                "authors" => seen.set(1, &mut f.authors, || p.collect(read_hex).map(Some)),
+                "ids" => seen.set(0, &mut f.ids, || keys(p)),
+                "authors" => seen.set(1, &mut f.authors, || keys(p)),
                 "kinds" => seen.set(2, &mut f.kinds, || {
-                    p.collect(Parser::integer::<u16, 1>).map(Some)
+                    let kinds: Vec<u16> = p.collect(Parser::integer::<u16, 1>)?;
+                    Ok(Some(kinds.into()))
                 }),
                 "since" => seen.set(3, &mut f.since, || p.integer::<_, 10>().map(Some)),
                 "until" => seen.set(4, &mut f.until, || p.integer::<_, 10>().map(Some)),
@@ -337,7 +342,8 @@ impl Filter {
                 _ => match name.strip_prefix('#').map(TagName::new) {
                     Some(Ok(tag)) => {
                         seen.insert(7 + tag.index())?;
-                        f.tags.insert(tag, p.collect(read_string)?);
+                        let values: Vec<String> = p.collect(read_string)?;
+                        f.tags.insert(tag, values.into());
                         Ok(())
                     }
                     _ => p.skip_value(depth),

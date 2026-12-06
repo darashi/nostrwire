@@ -4,6 +4,7 @@ mod event;
 mod filter;
 mod information;
 mod relay_message;
+mod sorted_set;
 mod subscription;
 
 pub use client_message::ClientMessage;
@@ -13,6 +14,7 @@ pub use event::{
 pub use filter::{Filter, Filters, TagName};
 pub use information::{Fee, Fees, Limitation, RawJson, RelayInformation};
 pub use relay_message::RelayMessage;
+pub use sorted_set::SortedSet;
 pub use subscription::SubscriptionId;
 
 use crate::ParseError;
