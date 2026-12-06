@@ -1,9 +1,13 @@
 use nostrwire::{
     AuthEvent, ClientMessage, Event, Filter, Filters, KindClass, NegentropyMessage, ParseError,
-    Rejection, RelayMessage, SortedSet, SubscriptionId, Tag, TagName, UnsignedEvent,
+    RawJson, Rejection, RelayMessage, SortedSet, SubscriptionId, Tag, TagName, UnsignedEvent,
 };
 use std::collections::BTreeSet;
 use std::sync::Arc;
+
+fn raw(text: &str) -> RawJson {
+    RawJson::new(text).unwrap()
+}
 
 fn sid(id: &str) -> SubscriptionId {
     SubscriptionId::new(id).unwrap()
@@ -123,15 +127,33 @@ fn filters_round_trip_through_json() {
         let json = filter.to_json();
         assert_eq!(Filter::from_json(&json), Ok(filter), "{json}");
     }
-    // Unknown fields are ignored with whatever value they hold.
-    let kinds = Filter {
-        kinds: Some([1].into()),
-        ..Filter::default()
-    };
+    // Unknown fields are kept in order, with whatever value they hold, and
+    // written back after the others.
+    let text = r##"{"x":2,"kinds":[1],"#ab":{"y":[null]},"#1":[3],"#":"z"}"##;
+    let filter = Filter::from_json(text).unwrap();
     assert_eq!(
-        Filter::from_json(r##"{"kinds":[1],"x":2,"#ab":{"y":[null]},"#1":[3]}"##),
-        Ok(kinds)
+        filter,
+        Filter {
+            kinds: Some([1].into()),
+            extra: vec![
+                ("x".into(), raw("2")),
+                ("#ab".into(), raw(r#"{"y":[null]}"#)),
+                ("#1".into(), raw("[3]")),
+                ("#".into(), raw(r#""z""#)),
+            ],
+            ..Filter::default()
+        }
     );
+    let json = filter.to_json();
+    assert_eq!(
+        json,
+        r##"{"kinds":[1],"x":2,"#ab":{"y":[null]},"#1":[3],"#":"z"}"##
+    );
+    assert_eq!(Filter::from_json(&json), Ok(filter));
+    let mut full = full_filter();
+    full.extra = vec![("x".into(), raw("[1, 2]")), ("x".into(), raw("{}"))];
+    let json = full.to_json();
+    assert_eq!(Filter::from_json(&json), Ok(full), "{json}");
     assert_eq!(
         Filter::from_json("[]"),
         Err(ParseError::WrongType("an object"))
@@ -203,18 +225,53 @@ fn sorted_sets_contain_exactly_what_they_were_given() {
 }
 
 #[test]
-fn tag_names_are_one_letter_and_other_tag_fields_are_ignored() {
+fn tag_names_are_one_letter_and_other_tag_fields_are_kept_as_extra() {
     for valid in ["t", "E", "P", "z", "A", "e", "p"] {
         assert_eq!(tag(valid).as_str(), valid);
     }
     for invalid in ["", "ab", "#t", "1", "é"] {
         assert_eq!(TagName::new(invalid), Err(ParseError::InvalidTagName));
+        let json = format!(r##"{{"#{invalid}":[]}}"##);
+        let filter = Filter::from_json(&json).unwrap();
         assert_eq!(
-            Filter::from_json(&format!(r##"{{"#{invalid}":[]}}"##)),
-            Ok(Filter::default()),
+            filter,
+            Filter {
+                extra: vec![(format!("#{invalid}"), raw("[]"))],
+                ..Filter::default()
+            },
             "{invalid}"
         );
+        assert_eq!(filter.to_json(), json);
     }
+}
+
+// A proxy writes extra members back upstream, so a name with a quote, a
+// backslash or a control character must stay one name.
+#[test]
+fn extra_member_names_are_escaped_when_written() {
+    let text = r#"{"a\"b":1,"c\u0001\\":[2]}"#;
+    let filter = Filter::from_json(text).unwrap();
+    assert_eq!(filter.extra[0].0, "a\"b");
+    assert_eq!(filter.extra[1].0, "c\u{1}\\");
+    assert_eq!(filter.to_json(), text);
+    assert_eq!(Filter::from_json(&filter.to_json()).unwrap(), filter);
+}
+
+#[test]
+fn extra_members_named_like_fields_are_not_written() {
+    let mut filter = Filter {
+        kinds: Some([1].into()),
+        ..Filter::default()
+    };
+    for name in [
+        "ids", "authors", "kinds", "since", "until", "limit", "search", "#t", "#Z",
+    ] {
+        filter.extra.push((name.into(), raw("[2]")));
+    }
+    filter.extra.push(("#tt".into(), raw("[3]")));
+    let json = filter.to_json();
+    assert_eq!(json, r##"{"kinds":[1],"#tt":[3]}"##);
+    assert!(Filter::from_json(&json).is_ok());
 }
 
 #[test]
@@ -639,9 +696,11 @@ fn a_repeated_member_is_an_error_only_where_it_is_read() {
         ClientMessage::parse(&message),
         Ok(ClientMessage::Event(event))
     );
+    // A filter keeps them, repeats too.
     let req = r##"["REQ","s",{"#ab":1,"#ab":2,"kinds":[1]}]"##;
     let filter = Filter {
         kinds: Some([1].into()),
+        extra: vec![("#ab".into(), raw("1")), ("#ab".into(), raw("2"))],
         ..Filter::default()
     };
     assert_eq!(

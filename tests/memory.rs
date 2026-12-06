@@ -135,6 +135,14 @@ fn decoding_allocates_a_small_multiple_of_the_message() {
             ),
         ),
         (
+            "REQ of one filter with distinct unknown fields",
+            numbered(r#"["REQ","s",{"#, |i| format!(r#""{i}":0,"#), "}]"),
+        ),
+        (
+            "REQ of 1000 filters with one unknown field",
+            format!(r#"["REQ","s",{}]"#, [r#"{"a":0}"#; 1000].join(",")),
+        ),
+        (
             "EVENT of one-element tags",
             repeat(
                 &format!(r#"["EVENT",{event_head}"content":"","tags":["#),

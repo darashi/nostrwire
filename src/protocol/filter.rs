@@ -1,4 +1,4 @@
-use super::{Event, SortedSet, read_hex, read_string, write_strings};
+use super::{Event, RawJson, SortedSet, read_hex, read_string, write_strings};
 use crate::ParseError;
 use crate::crypto::Hex;
 use crate::json::{self, Parser, Seen, quote};
@@ -8,8 +8,8 @@ use core::fmt::{self, Write};
 use core::ops::Deref;
 
 /// One event filter. An event matches when it satisfies every condition that
-/// is set, apart from `limit` and `search`, which [`Filter::matches`]
-/// ignores. The default filter matches every event.
+/// is set, apart from `limit`, `search` and `extra`, which
+/// [`Filter::matches`] ignores. The default filter matches every event.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Filter {
     /// Event IDs to accept.
@@ -30,6 +30,36 @@ pub struct Filter {
     pub limit: Option<u64>,
     /// NIP-50 search query, including any search extensions.
     pub search: Option<String>,
+    /// Members that NIP-01 and NIP-50 do not define, in the order received,
+    /// with their values as written. These include `#` fields whose name is
+    /// not one ASCII letter, such as `#ab`, and a member that appears twice
+    /// is kept twice. [`Filter::matches`] ignores them; an application may
+    /// reject a filter that has any, or pass them on.
+    ///
+    /// Encoding writes them after the other fields, in order, except a member
+    /// named like one of them, such as `kinds` or `#t`, which is not written:
+    /// set the field instead.
+    ///
+    /// ```
+    /// use nostrwire::{Filter, RawJson};
+    ///
+    /// let filter = Filter::from_json(r##"{"kinds":[1],"foo":1,"#ab":["x"]}"##).unwrap();
+    /// let names: Vec<&str> = filter.extra.iter().map(|(name, _)| name.as_str()).collect();
+    /// assert_eq!(names, ["foo", "#ab"]);
+    /// assert_eq!(filter.extra[1].1, RawJson::new(r#"["x"]"#).unwrap());
+    /// // An application that knows no extensions can refuse the filter.
+    /// let check = |filter: &Filter| match filter.extra.first() {
+    ///     Some((name, _)) => Err(format!("unsupported field: {name}")),
+    ///     None => Ok(()),
+    /// };
+    /// assert_eq!(check(&filter), Err("unsupported field: foo".into()));
+    /// assert_eq!(filter.to_json(), r##"{"kinds":[1],"foo":1,"#ab":["x"]}"##);
+    /// ```
+    // A Vec rather than a BTreeMap, because a request carries up to 1000
+    // filters and a B-tree allocates a node of eleven entries even for one
+    // member, nearly doubling what a REQ of filters with one unknown member
+    // each allocates.
+    pub extra: Vec<(String, RawJson)>,
 }
 
 /// The name of a single-letter tag condition in a [`Filter`]: one ASCII
@@ -59,8 +89,9 @@ pub struct TagName(u8);
 
 impl TagName {
     /// Check that `name` is one ASCII letter. Otherwise return
-    /// [`ParseError::InvalidTagName`]. Parsing a filter ignores a `#` field
-    /// whose name this rejects, as it ignores other unknown fields.
+    /// [`ParseError::InvalidTagName`]. Parsing a filter keeps a `#` field
+    /// whose name this rejects in [`Filter::extra`], as it keeps other
+    /// unknown fields.
     pub fn new(name: &str) -> Result<Self, ParseError> {
         match name.as_bytes() {
             &[letter] if letter.is_ascii_alphabetic() => Ok(Self(letter)),
@@ -212,7 +243,7 @@ impl Filter {
     ///
     /// This ignores `limit`, which applies to the initial query, and `search`,
     /// whose interpretation NIP-50 leaves to the relay. Check `search`
-    /// separately when the relay supports it.
+    /// separately when the relay supports it. It also ignores `extra`.
     pub fn matches(&self, event: &Event) -> bool {
         // Whether a tag of the event has this name and an accepted first value.
         let tagged = |name: &str, accept: &dyn Fn(&str) -> bool| {
@@ -238,7 +269,7 @@ impl Filter {
     }
 
     /// Encode the filter as a NIP-01 JSON object, with tag conditions as
-    /// `"#x":[...]` fields.
+    /// `"#x":[...]` fields, followed by the members of [`Filter::extra`].
     pub fn to_json(&self) -> String {
         let mut out = String::new();
         self.write_json(&mut out);
@@ -247,8 +278,8 @@ impl Filter {
 
     /// Decode a NIP-01 JSON filter object, as found in a `REQ`. Fields that
     /// NIP-01 and NIP-50 do not define, including `#` fields whose name is not
-    /// one ASCII letter, are ignored with their values, because clients send
-    /// extensions that a relay may not know.
+    /// one ASCII letter, are accepted, because clients send extensions that a
+    /// relay may not know, and kept in [`Filter::extra`] as written.
     pub fn from_json(text: &str) -> Result<Self, ParseError> {
         json::decode(text, |parser| Self::read(parser, 0))
     }
@@ -311,6 +342,12 @@ impl Filter {
             field(out, "search");
             quote(out, search);
         }
+        for (name, value) in &self.extra {
+            if !is_field(name) {
+                field(out, name);
+                out.push_str(value.as_str());
+            }
+        }
         if first {
             out.push('{');
         }
@@ -346,10 +383,24 @@ impl Filter {
                         f.tags.insert(tag, values.into());
                         Ok(())
                     }
-                    _ => p.skip_value(depth),
+                    _ => {
+                        let value = RawJson(p.raw(depth)?.to_owned());
+                        f.extra.push((name.into_owned(), value));
+                        Ok(())
+                    }
                 },
             }
         })?;
         Ok(filter)
     }
+}
+
+// Whether a member of this name is read into a field of a filter.
+fn is_field(name: &str) -> bool {
+    matches!(
+        name,
+        "ids" | "authors" | "kinds" | "since" | "until" | "limit" | "search"
+    ) || name
+        .strip_prefix('#')
+        .is_some_and(|tag| TagName::new(tag).is_ok())
 }

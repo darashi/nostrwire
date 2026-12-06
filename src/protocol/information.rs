@@ -187,7 +187,7 @@ impl Fee {
 /// }
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RawJson(String);
+pub struct RawJson(pub(crate) String);
 
 impl RawJson {
     /// Check that `text` is one JSON value and keep it without surrounding
