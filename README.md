@@ -230,13 +230,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Both roles offer or accept permessage-deflate by default, with a 12-bit window. `with_compression(Compression::new(window_bits))` chooses another window, and `without_compression()` turns compression off. The peer must agree in the handshake; otherwise nothing is compressed. Compressed messages use context takeover: each refers to the earlier ones through a window of `2^window_bits` bytes, from 8 to 15, so a stream of similar messages, such as search results, gets much smaller frames.
 
-`with_compression(Compression::new(window_bits).with_effort(Effort::Fast))` trades frame size for speed. `Effort::Thorough`, the default, tries up to 32 earlier positions for each repeat. `Effort::Fast` tries one, found in a smaller hash table from 9-bit windows up, so it also takes less memory. With context takeover a message then takes 65 to 80% of the time. The peer decompresses either the same way.
+`with_compression(Compression::new(window_bits).with_effort(Effort::Fast))` trades frame size for speed. `Effort::Thorough`, the default, tries up to 32 earlier positions for each repeat. `Effort::Fast` keeps only the most recent position for each hash and uses a smaller hash table for windows of 9 bits and up. With context takeover a message then takes 65 to 80% of the time. The peer decompresses either the same way.
 
 | `window_bits` | Window memory per connection | Frame bytes per text byte | With `Effort::Fast` |
 | --- | --- | --- | --- |
-| 10 | 9 KiB | 45% | 48%, 6 KiB |
-| 12 | 36 KiB | 40% | 42%, 24 KiB |
-| 15 | 288 KiB | 40% | 40%, 192 KiB |
+| 10 | 9 KiB | 45% | 48%, 2 KiB |
+| 12 | 36 KiB | 40% | 42%, 8 KiB |
+| 15 | 288 KiB | 40% | 40%, 64 KiB |
 
 The ratios are for the benchmark's stream of 2,000 `EVENT` messages, the events in `tests/data/events.jsonl` with random IDs and signatures. Compressing each message on its own gives 72% on the same stream. On 3,000 Japanese kind-1 notes from public relays, not in the repository, the ratios at 10, 12 and 15 bits are 55%, 51% and 45%, and 61%, 53% and 47% with `Effort::Fast`; reproduce with `NOSTRWIRE_BENCH_EVENTS=<file>`. Window size matters more on varied traffic like this than on the benchmark's stream. The window costs memory on every connection, so a relay with many connections may choose a small one. The memory in the table is for compressing. Decompressing incoming messages keeps up to 32 KiB more, whatever the window.
 

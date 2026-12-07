@@ -220,7 +220,7 @@ fn next_mask(seed: &[u8; 32]) -> [u8; 4] {
 /// to earlier ones through a window of `2^window_bits` bytes, so a stream of
 /// similar messages, such as search results, gets much smaller frames. The
 /// window costs memory on every connection: 9 KiB at 10 bits, 36 KiB
-/// at 12 and 288 KiB at 15, or 6, 24 and 192 KiB with [`Effort::Fast`]. The
+/// at 12 and 288 KiB at 15, or 2, 8 and 64 KiB with [`Effort::Fast`]. The
 /// default, used by both connections unless configured otherwise, has a
 /// 12-bit window and [`Effort::Thorough`]; [`Compression::with_effort`]
 /// trades frame size for speed. The peer must agree to

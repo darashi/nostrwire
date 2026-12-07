@@ -414,10 +414,10 @@ fn match_length(a: &[u8], b: &[u8]) -> usize {
 #[non_exhaustive]
 pub enum Effort {
     /// Try one earlier position for each repeat, found by a hash of four
-    /// bytes. With context takeover the table is a quarter the size from
-    /// 10-bit windows up. With
-    /// context takeover a message takes 65 to 80% of the time, and frames
-    /// grow by up to 5% of the text, most with small windows.
+    /// bytes. It keeps only the latest position for each hash. With
+    /// context takeover the hash table is a quarter the size from 10-bit
+    /// windows up, a message takes 65 to 80% of the time, and frames grow
+    /// by up to 5% of the text, most with small windows.
     Fast,
     /// Try up to 32 earlier positions for each repeat, for the smallest
     /// frames.
@@ -469,7 +469,8 @@ struct Matcher {
     head: Vec<u32>,
     // The previous position with the same hash, indexed by position modulo
     // its length, a power of two of at least the window. A position's entry
-    // is overwritten only once the position is out of the window.
+    // is overwritten only once the position is out of the window. Empty
+    // when the search uses only the latest position in `head`.
     previous: Vec<u32>,
     window: usize,
     params: Params,
@@ -480,7 +481,11 @@ impl Matcher {
         Self {
             hash_bits,
             head: vec![NONE; 1 << hash_bits],
-            previous: vec![NONE; chain_slots.next_power_of_two()],
+            previous: if params.max_chain == 1 {
+                Vec::new()
+            } else {
+                vec![NONE; chain_slots.next_power_of_two()]
+            },
             window,
             params,
         }
@@ -508,9 +513,11 @@ impl Matcher {
     // return the latest position before it with the same hash.
     fn insert_at(&mut self, buf: &[u8], i: usize, position: u32) -> u32 {
         let h = self.hash(buf, i);
-        let mask = self.previous.len() - 1;
         let latest = self.head[h];
-        self.previous[position as usize & mask] = latest;
+        if !self.previous.is_empty() {
+            let mask = self.previous.len() - 1;
+            self.previous[position as usize & mask] = latest;
+        }
         self.head[h] = position;
         latest
     }
@@ -525,7 +532,6 @@ impl Matcher {
     // position is `position`, as (length, distance), or a length of 0.
     // `candidate` starts its hash chain.
     fn longest(&self, buf: &[u8], i: usize, position: u32, candidate: u32) -> (usize, usize) {
-        let mask = self.previous.len() - 1;
         let max_len = (buf.len() - i).min(258);
         let (mut best_len, mut best_distance) = (0, 0);
         let mut candidate = candidate;
@@ -559,6 +565,10 @@ impl Matcher {
                     }
                 }
             }
+            if self.previous.is_empty() {
+                break;
+            }
+            let mask = self.previous.len() - 1;
             let next = self.previous[candidate as usize & mask];
             if next >= candidate {
                 break;
@@ -1728,6 +1738,12 @@ mod tests {
     }
 
     const CONTEXT_BITS: [u8; 5] = [8, 9, 10, 12, 15];
+
+    #[test]
+    fn fast_compression_allocates_no_previous_positions() {
+        let context = Context::new(12, Effort::Fast);
+        assert_eq!(context.matcher.previous.capacity(), 0);
+    }
 
     // The test events with fresh IDs and signatures, so that no two are
     // alike.
