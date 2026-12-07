@@ -543,7 +543,7 @@ impl Event {
 
     /// Encode the event as a NIP-01 JSON object.
     pub fn to_json(&self) -> String {
-        let mut out = String::new();
+        let mut out = String::with_capacity(r#"{"id":""#.len() + 2 * self.id.len());
         self.write_json(&mut out);
         out
     }
