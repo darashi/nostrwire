@@ -232,8 +232,13 @@ fn codes(
                 if out.len() + len > limit {
                     return Err(InflateError::TooLarge);
                 }
-                for i in start..start + len {
-                    out.push(out[i]);
+                if len <= distance {
+                    out.extend_from_within(start..start + len);
+                } else {
+                    // An overlapping match reads bytes it has just appended.
+                    for i in start..start + len {
+                        out.push(out[i]);
+                    }
                 }
             }
         }
