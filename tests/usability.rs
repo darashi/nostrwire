@@ -437,6 +437,39 @@ fn messages_compressed_without_context_takeover_and_small_windows() {
 }
 
 #[test]
+fn fragmented_compressed_messages_have_separate_wire_and_text_limits() {
+    let offer = "Sec-WebSocket-Extensions: permessage-deflate\r\n";
+    let limited = |max| {
+        let mut limits = websocket::Limits::default();
+        limits.max_message_bytes = max;
+        open(Connection::default().with_limits(limits), offer).0
+    };
+
+    // The seven compressed bytes of "Hello" fit the five-byte text limit.
+    let wire = [
+        masked(0x41, &[0xf2, 0x48, 0xcd]),
+        masked(0x89, b"p"),
+        masked(0x80, &[0xc9, 0xc9, 0x07, 0x00]),
+    ]
+    .concat();
+    for max in [5, usize::MAX] {
+        assert!(matches!(
+            &feed(&mut limited(max), &wire)[..],
+            [Received::Write(_), Received::Invalid { text, .. }] if text == "Hello"
+        ));
+    }
+
+    // Even before the final fragment, stop at 16 + 2 + 64 compressed bytes.
+    let mut connection = limited(16);
+    assert!(feed(&mut connection, &masked(0x41, &[0; 41])).is_empty());
+    assert!(feed(&mut connection, &masked(0x00, &[0; 41])).is_empty());
+    assert!(matches!(
+        &feed(&mut connection, &masked(0x00, &[0]))[..],
+        [Received::Failed { error, .. }] if error.code == 1009
+    ));
+}
+
+#[test]
 fn compression_violations_close_the_connection() {
     let offer = "Sec-WebSocket-Extensions: permessage-deflate\r\n";
     let hello = [0xf2, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00];

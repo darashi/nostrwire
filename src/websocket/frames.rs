@@ -68,9 +68,12 @@ impl Frames {
                     },
                 ));
             }
-            match opcode {
-                0 if self.fragmented.is_none() => {
-                    return Err(ProtocolError::new(1002, "unexpected continuation"));
+            let (used, compressed) = match opcode {
+                0 => {
+                    let Some((message, compressed)) = &self.fragmented else {
+                        return Err(ProtocolError::new(1002, "unexpected continuation"));
+                    };
+                    (message.len(), *compressed)
                 }
                 1 | 2 if self.fragmented.is_some() => {
                     return Err(ProtocolError::new(1002, "expected continuation"));
@@ -79,9 +82,9 @@ impl Frames {
                 8..=10 if !fin || short_len > 125 => {
                     return Err(ProtocolError::new(1002, "invalid control frame"));
                 }
-                0 | OPCODE_TEXT | OPCODE_CLOSE..=OPCODE_PONG => {}
+                OPCODE_TEXT | OPCODE_CLOSE..=OPCODE_PONG => (0, rsv1),
                 _ => return Err(ProtocolError::new(1002, "reserved opcode")),
-            }
+            };
 
             let mask_start = match short_len {
                 126 => 4,
@@ -108,14 +111,15 @@ impl Frames {
                 }
                 n => u64::from(n),
             };
-            let used = if opcode == 0 {
-                self.fragmented
-                    .as_ref()
-                    .map_or(0, |(message, _)| message.len())
+            // A fixed Huffman literal can take nine bits. Allow one extra
+            // bit per byte and 64 bytes for block headers and padding, while
+            // still bounding the input even for a stream of empty blocks.
+            let wire_limit = if compressed {
+                max.saturating_add(max / 8).saturating_add(64)
             } else {
-                0
+                max
             };
-            if len > max.saturating_sub(used) as u64 {
+            if len > wire_limit.saturating_sub(used) as u64 {
                 return Err(ProtocolError::new(1009, "message too large"));
             }
             let payload_start = mask_start + if self.masked { 4 } else { 0 };
@@ -129,7 +133,7 @@ impl Frames {
                 unmask(&mut data, *self.header.last_chunk().unwrap());
             }
             self.header.clear();
-            let compressed = match opcode {
+            match opcode {
                 OPCODE_CLOSE => {
                     validate_close(&data)?;
                     return Ok(Some(Message::Close(data)));
@@ -142,16 +146,14 @@ impl Frames {
                     if !fin {
                         continue;
                     }
-                    let (message, compressed) = self.fragmented.take().unwrap();
-                    data = message;
-                    compressed
+                    data = self.fragmented.take().unwrap().0;
                 }
                 _ if !fin => {
-                    self.fragmented = Some((data, rsv1));
+                    self.fragmented = Some((data, compressed));
                     continue;
                 }
-                _ => rsv1,
-            };
+                _ => {}
+            }
             if compressed {
                 let inflater = self.inflater.as_mut().unwrap();
                 data = inflater.inflate(&data, max).map_err(|error| match error {

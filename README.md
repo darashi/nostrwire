@@ -228,6 +228,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Compression
 
+On both sides, `max_message_bytes` limits the decompressed message. Compression can make a message larger, so the receiver allows up to `max_message_bytes + max_message_bytes / 8 + 64` bytes of compressed payload across all fragments, rounding the division down. Exceeding either limit closes the connection with 1009.
+
 Both roles offer or accept permessage-deflate by default, with a 12-bit window. `with_compression(Compression::new(window_bits))` chooses another window, and `without_compression()` turns compression off. The peer must agree in the handshake; otherwise nothing is compressed. Compressed messages use context takeover: each refers to the earlier ones through a window of `2^window_bits` bytes, from 8 to 15, so a stream of similar messages, such as search results, gets much smaller frames.
 
 `with_compression(Compression::new(window_bits).with_effort(Effort::Fast))` trades frame size for speed. `Effort::Thorough`, the default, tries up to 32 earlier positions for each repeat. `Effort::Fast` keeps only the most recent position for each hash and uses a smaller hash table for windows of 9 bits and up. With context takeover a message then takes 65 to 80% of the time. The peer decompresses either the same way.

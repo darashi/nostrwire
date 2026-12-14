@@ -319,6 +319,46 @@ fn messages_flow_both_ways_with_and_without_compression() {
 }
 
 #[test]
+fn compressed_messages_can_expand_on_the_wire_at_the_text_limit() {
+    let close = ClientMessage::close(sid("x"));
+    let eose = RelayMessage::eose(sid("x"));
+    let mut relay_limits = nostrwire::websocket::Limits::default();
+    relay_limits.max_message_bytes = close.to_json().len();
+    let mut client_limits = relay_limits;
+    client_limits.max_message_bytes = eose.to_json().len();
+    let Open {
+        mut client,
+        mut relay,
+        mut to_relay,
+        mut to_client,
+    } = open(
+        connect().with_limits(client_limits),
+        relay::Connection::default().with_limits(relay_limits),
+    );
+
+    let request = to_relay.frame(&close);
+    let reply = to_client.frame(&eose);
+    assert_eq!(request[0], 0xc1);
+    assert_eq!(reply[0], 0xc1);
+    assert!(request.len() - 6 > relay_limits.max_message_bytes);
+    assert!(reply.len() - 2 > client_limits.max_message_bytes);
+    assert_eq!(
+        relay_feed(&mut relay, &request),
+        [relay::Received::Message {
+            text: close.to_json(),
+            message: close,
+        }]
+    );
+    assert_eq!(
+        client_feed(&mut client, &reply),
+        [client::Received::Message {
+            text: eose.to_json(),
+            message: eose,
+        }]
+    );
+}
+
+#[test]
 fn ping_pong_in_both_directions() {
     let Open {
         mut client,

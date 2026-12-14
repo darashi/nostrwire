@@ -86,6 +86,9 @@ pub struct Limits {
     pub max_header_bytes: usize,
     /// Bytes of one incoming message after reassembly and decompression, or
     /// of the body of a NIP-11 document. The default is 1 MiB.
+    /// Compressed WebSocket payloads may grow on the wire. Their combined
+    /// size across all fragments is limited to this many bytes plus one
+    /// eighth of the limit (rounded down) and 64 bytes for DEFLATE overhead.
     pub max_message_bytes: usize,
     /// Filters in one `REQ` or `COUNT`. Decoding stops at the first filter
     /// past it, so an empty filter, a few bytes of text that decode to a
