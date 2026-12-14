@@ -1,7 +1,4 @@
-// Decoding a message must not allocate more than a small multiple of its
-// size, whatever its shape, so a peer cannot make a relay or client allocate
-// far more memory than it sends. Every allocation in this binary is counted,
-// so it holds one test.
+// Every allocation in this binary is counted, so it holds one test.
 
 use nostrwire::websocket::Limits;
 use nostrwire::{ClientMessage, Filter, RelayMessage, client, relay};
@@ -10,10 +7,12 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 struct Counting;
 
+static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
 static CURRENT: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
 
 fn grow(bytes: usize) {
+    ALLOCATIONS.fetch_add(1, Relaxed);
     let current = CURRENT.fetch_add(bytes, Relaxed) + bytes;
     PEAK.fetch_max(current, Relaxed);
 }
@@ -80,6 +79,21 @@ fn numbered(head: &str, unit: impl Fn(usize) -> String, tail: &str) -> String {
 }
 
 #[test]
+fn message_allocation_limits() {
+    // Masking a frame needs only the output buffer, including for a Ping.
+    let (_, mut encoder) = client::Connection::upgraded([1; 32]);
+    let before = ALLOCATIONS.load(Relaxed);
+    std::hint::black_box(encoder.text(r#"["CLOSE","x"]"#));
+    assert_eq!(ALLOCATIONS.load(Relaxed) - before, 1);
+    let before = ALLOCATIONS.load(Relaxed);
+    std::hint::black_box(encoder.ping(b"ping").unwrap());
+    assert_eq!(ALLOCATIONS.load(Relaxed) - before, 1);
+
+    decoding_allocates_a_small_multiple_of_the_message();
+}
+
+// Bound the memory a peer can make a relay or client allocate, whatever
+// the shape of the message.
 fn decoding_allocates_a_small_multiple_of_the_message() {
     // An event object up to its last two members, which each case adds.
     let event_head = format!(

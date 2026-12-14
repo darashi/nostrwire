@@ -210,8 +210,9 @@ fn next_nonce() -> u64 {
 }
 
 fn mask(seed: &[u8; 32], nonce: u64) -> [u8; 4] {
-    let mut input = seed.to_vec();
-    input.extend(nonce.to_le_bytes());
+    let mut input = [0; 40];
+    input[..32].copy_from_slice(seed);
+    input[32..].copy_from_slice(&nonce.to_le_bytes());
     *sha256(&input).first_chunk().unwrap()
 }
 
