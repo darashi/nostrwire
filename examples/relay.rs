@@ -219,6 +219,7 @@ fn serve(socket: &mut TcpStream, relay: &Mutex<Relay>, id: usize) -> io::Result<
                     socket.set_read_timeout(None)?;
                 }
                 Received::Write(bytes) => relay.lock().unwrap().send(id, Outgoing::Bytes(bytes)),
+                Received::Pong(_) => {}
                 Received::WriteAndClose(bytes) | Received::Failed { bytes, .. } => {
                     return Ok(Some(bytes));
                 }

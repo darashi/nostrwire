@@ -79,9 +79,11 @@ fn main() -> io::Result<()> {
                             let encoder = encoder.as_mut().expect("opened before messages");
                             socket.write_all(&encoder.frame(&req))?;
                         }
-                        RelayMessage::Eose { subscription, .. } if subscription == request => {
-                            // Keep reading until the relay answers the Close. A
-                            // repeated EOSE finds the Close already sent.
+                        RelayMessage::Eose { subscription, .. }
+                        | RelayMessage::Closed { subscription, .. }
+                            if subscription == request =>
+                        {
+                            // Send Close only once and keep reading for the reply.
                             if let Ok(close) = connection.close(1000, "") {
                                 socket.write_all(&close)?;
                             }

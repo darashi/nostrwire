@@ -327,7 +327,7 @@ The client first fetches the relay's NIP-11 document over a separate socket and 
 ["REQ","notes",{"kinds":[1],"limit":10}]
 ```
 
-It prints the stored events and `["EOSE","notes"]`, closes the connection with 1000, waits for the relay's Close and then for the relay to close the TCP connection. Malformed relay messages are printed as errors without ending the connection. To connect to another relay, append `-- ws://<HOST>:<PORT>/`. The example does not support `wss://`. [Client source](examples/client.rs)
+It prints the stored events and `["EOSE","notes"]`. On `EOSE` or `CLOSED` for that subscription, it sends a Close with code 1000, waits for the relay's Close and then for the relay to close the TCP connection. Malformed relay messages are printed as errors without ending the connection. To connect to another relay, append `-- ws://<HOST>:<PORT>/`. The example does not support `wss://`. [Client source](examples/client.rs)
 
 The relay sends matching stored events as `EVENT` messages, then `["EOSE","notes"]`, even if the history is empty. New matching notes from any connection arrive on the same subscription until the client sends `["CLOSE","notes"]`.
 
