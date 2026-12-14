@@ -45,6 +45,9 @@ pub enum ParseError {
     NotAuthEvent,
     /// A [`TagName`](crate::TagName) is not one ASCII letter.
     InvalidTagName,
+    /// An extra member would collide with a field of the filter or relay
+    /// information document.
+    ReservedFieldName,
     /// The message is valid JSON with the wrong overall shape, such as an
     /// unknown command or the wrong number of elements. The reason names the
     /// problem.
@@ -71,6 +74,7 @@ impl fmt::Display for ParseError {
             }
             Self::NotAuthEvent => f.write_str("expected a kind 22242 authentication event"),
             Self::InvalidTagName => f.write_str("tag name is not one ASCII letter"),
+            Self::ReservedFieldName => f.write_str("reserved field name"),
             Self::TooManyFilters => f.write_str("too many filters"),
         }
     }

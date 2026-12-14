@@ -24,7 +24,7 @@ use core::str::FromStr;
 /// information.limitation.max_limit = Some(500);
 /// information
 ///     .extra
-///     .insert("relay_countries".into(), RawJson::new(r#"["JP"]"#).unwrap());
+///     .insert("relay_countries".parse().unwrap(), RawJson::new(r#"["JP"]"#).unwrap());
 /// let json = information.to_json();
 /// assert_eq!(
 ///     json,
@@ -62,32 +62,76 @@ pub struct RelayInformation {
     pub limitation: Limitation,
     /// The fees the relay charges.
     pub fees: Fees,
-    /// Members this type does not model, by name, such as `relay_countries` or
-    /// `retention` from older relays. Parsing keeps every such member of the
-    /// document here, but not those inside `limitation` or `fees`.
-    /// Encoding writes them after the other fields, except a member named like
-    /// one of them, such as `name`, which is not written: set the field
-    /// instead.
-    pub extra: BTreeMap<String, RawJson>,
+    /// Unknown top-level members such as `relay_countries`. Parsing rejects
+    /// duplicate top-level names and drops unknown members inside `limitation`,
+    /// `fees` or a fee. Encoding writes the extra members in key order after
+    /// the dedicated fields.
+    pub extra: BTreeMap<RelayInformationExtraName, RawJson>,
 }
 
-// The members that the fields of RelayInformation write.
-const FIELDS: [&str; 14] = [
-    "name",
-    "description",
-    "banner",
-    "icon",
-    "pubkey",
-    "self",
-    "contact",
-    "supported_nips",
-    "software",
-    "version",
-    "terms_of_service",
-    "payments_url",
-    "limitation",
-    "fees",
-];
+extra_name! {
+    /// A key in [`RelayInformation::extra`]. The document reserves the JSON
+    /// names of its dedicated fields, including `self` for
+    /// [`RelayInformation::self_pubkey`]. The map accepts `&str` for lookups.
+    ///
+    /// ```
+    /// use nostrwire::{RawJson, RelayInformation, RelayInformationExtraName};
+    ///
+    /// let mut info = RelayInformation::default();
+    /// let key = RelayInformationExtraName::new("region").unwrap();
+    /// info.extra.insert(key, RawJson::new(r#""JP""#).unwrap());
+    /// assert_eq!(info.extra["region"].as_str(), r#""JP""#);
+    /// assert!(RelayInformationExtraName::new("name").is_err());
+    /// ```
+    ///
+    /// Each key belongs to its object type. For example, `name` is a valid
+    /// filter extension and a dedicated field in a relay information document.
+    ///
+    /// ```compile_fail,E0308
+    /// let mut info = nostrwire::RelayInformation::default();
+    /// let key = nostrwire::FilterExtraName::new("name").unwrap();
+    /// info.extra.insert(key, nostrwire::RawJson::new("1").unwrap());
+    /// ```
+    RelayInformationExtraName, field
+}
+
+#[derive(Clone, Copy)]
+enum Field {
+    Name,
+    Description,
+    Banner,
+    Icon,
+    Pubkey,
+    SelfPubkey,
+    Contact,
+    SupportedNips,
+    Software,
+    Version,
+    TermsOfService,
+    PaymentsUrl,
+    Limitation,
+    Fees,
+}
+
+fn field(name: &str) -> Option<Field> {
+    Some(match name {
+        "name" => Field::Name,
+        "description" => Field::Description,
+        "banner" => Field::Banner,
+        "icon" => Field::Icon,
+        "pubkey" => Field::Pubkey,
+        "self" => Field::SelfPubkey,
+        "contact" => Field::Contact,
+        "supported_nips" => Field::SupportedNips,
+        "software" => Field::Software,
+        "version" => Field::Version,
+        "terms_of_service" => Field::TermsOfService,
+        "payments_url" => Field::PaymentsUrl,
+        "limitation" => Field::Limitation,
+        "fees" => Field::Fees,
+        _ => return None,
+    })
+}
 
 /// The limits that a relay places on clients, the `limitation` object of a
 /// NIP-11 document. A request that exceeds them may be rejected.
@@ -317,9 +361,7 @@ impl RelayInformation {
             self.fees.write_json(object.name("fees"));
         }
         for (name, value) in &self.extra {
-            if !FIELDS.contains(&name.as_str()) {
-                object.name(name).push_str(value.as_str());
-            }
+            object.name(name.as_str()).push_str(value.as_str());
         }
         object.close();
         out
@@ -361,38 +403,36 @@ impl RelayInformation {
         let mut seen = Seen::default();
         parser.object(Parser::string, |p, name| {
             let info = &mut information;
-            match &*name {
-                "name" => seen.set(0, &mut info.name, || text(p, 1)),
-                "description" => seen.set(1, &mut info.description, || text(p, 1)),
-                "banner" => seen.set(2, &mut info.banner, || text(p, 1)),
-                "icon" => seen.set(3, &mut info.icon, || text(p, 1)),
-                "pubkey" => seen.set(4, &mut info.pubkey, || p.lenient(1, read_hex)),
-                "self" => seen.set(5, &mut info.self_pubkey, || p.lenient(1, read_hex)),
-                "contact" => seen.set(6, &mut info.contact, || text(p, 1)),
-                "supported_nips" => seen.set(7, &mut info.supported_nips, || {
-                    Ok(integers(p, 1)?.unwrap_or_default())
-                }),
-                "software" => seen.set(8, &mut info.software, || text(p, 1)),
-                "version" => seen.set(9, &mut info.version, || text(p, 1)),
-                "terms_of_service" => seen.set(10, &mut info.terms_of_service, || text(p, 1)),
-                "payments_url" => seen.set(11, &mut info.payments_url, || text(p, 1)),
-                "limitation" => seen.set(12, &mut info.limitation, || {
-                    Ok(p.lenient(1, |p| Limitation::read(p, 1))?
-                        .unwrap_or_default())
-                }),
-                "fees" => seen.set(13, &mut info.fees, || {
-                    Ok(p.lenient(1, |p| Fees::read(p, 1))?.unwrap_or_default())
-                }),
-                // Like the other members, a repeated one is an error, rather
-                // than one of its values dropped without a word.
-                _ => {
-                    let value = RawJson(p.raw(1)?.to_owned());
-                    match info.extra.insert(name.into_owned(), value) {
-                        Some(_) => Err(json::DUPLICATE),
-                        None => Ok(()),
-                    }
+            let Some(field) = field(&name) else {
+                let name = RelayInformationExtraName(name.into_owned());
+                let value = RawJson(p.raw(1)?.to_owned());
+                return match info.extra.insert(name, value) {
+                    Some(_) => Err(json::DUPLICATE),
+                    None => Ok(()),
+                };
+            };
+            seen.insert(field as u32)?;
+            match field {
+                Field::Name => info.name = text(p, 1)?,
+                Field::Description => info.description = text(p, 1)?,
+                Field::Banner => info.banner = text(p, 1)?,
+                Field::Icon => info.icon = text(p, 1)?,
+                Field::Pubkey => info.pubkey = p.lenient(1, read_hex)?,
+                Field::SelfPubkey => info.self_pubkey = p.lenient(1, read_hex)?,
+                Field::Contact => info.contact = text(p, 1)?,
+                Field::SupportedNips => info.supported_nips = integers(p, 1)?.unwrap_or_default(),
+                Field::Software => info.software = text(p, 1)?,
+                Field::Version => info.version = text(p, 1)?,
+                Field::TermsOfService => info.terms_of_service = text(p, 1)?,
+                Field::PaymentsUrl => info.payments_url = text(p, 1)?,
+                Field::Limitation => {
+                    info.limitation = p
+                        .lenient(1, |p| Limitation::read(p, 1))?
+                        .unwrap_or_default();
                 }
+                Field::Fees => info.fees = p.lenient(1, |p| Fees::read(p, 1))?.unwrap_or_default(),
             }
+            Ok(())
         })?;
         parser.end()?;
         Ok(information)

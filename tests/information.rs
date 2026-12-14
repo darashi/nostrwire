@@ -1,7 +1,9 @@
 use nostrwire::client;
 use nostrwire::relay::{self, Connection, Received};
 use nostrwire::websocket::Limits;
-use nostrwire::{Fee, Fees, Limitation, ParseError, RawJson, RelayInformation, hex};
+use nostrwire::{
+    Fee, Fees, Limitation, ParseError, RawJson, RelayInformation, RelayInformationExtraName, hex,
+};
 
 // The two example responses in NIP-11, as `jq` printed them.
 const NOSTR_WINE: &str = r#"{
@@ -307,7 +309,7 @@ fn every_field() -> RelayInformation {
             }],
         },
         extra: [(
-            "relay_countries".into(),
+            "relay_countries".parse().unwrap(),
             RawJson::new(r#"["JP", "US"]"#).unwrap(),
         )]
         .into(),
@@ -347,27 +349,44 @@ fn every_field_encodes_and_parses_back() {
 }
 
 #[test]
-fn encoding_writes_each_member_once_and_parses_back() {
-    // An extra member named like a field is not written, so the field wins
-    // and the document has no duplicate key.
-    let mut information = RelayInformation {
-        name: Some("field".into()),
-        ..RelayInformation::default()
-    };
-    for name in ["name", "self", "limitation", "fees"] {
-        information
-            .extra
-            .insert(name.into(), RawJson::new(r#""extra""#).unwrap());
+fn relay_information_extra_names_exclude_document_fields() {
+    for name in [
+        "name",
+        "description",
+        "banner",
+        "icon",
+        "pubkey",
+        "self",
+        "contact",
+        "supported_nips",
+        "software",
+        "version",
+        "terms_of_service",
+        "payments_url",
+        "limitation",
+        "fees",
+    ] {
+        assert_eq!(
+            name.parse::<RelayInformationExtraName>(),
+            Err(ParseError::ReservedFieldName)
+        );
     }
-    assert_eq!(information.to_json(), r#"{"name":"field"}"#);
+    let mut info = RelayInformation::default();
+    let key = RelayInformationExtraName::new("kinds").unwrap();
+    info.extra.insert(key, RawJson::new("[1]").unwrap());
+    assert_eq!(info.extra["kinds"].as_str(), "[1]");
+    assert_eq!(RelayInformation::from_json(&info.to_json()), Ok(info));
+}
 
+#[test]
+fn encoding_writes_each_member_once_and_parses_back() {
     // Extra members are checked as nested in the document, so the deepest
     // one that RawJson accepts still parses there.
     let nested = |depth: usize| format!("{}{}", "[".repeat(depth), "]".repeat(depth));
     assert!(RawJson::new(&nested(33)).is_err());
     let mut deep = RelayInformation::default();
     deep.extra
-        .insert("deep".into(), RawJson::new(&nested(32)).unwrap());
+        .insert("deep".parse().unwrap(), RawJson::new(&nested(32)).unwrap());
     assert_eq!(RelayInformation::from_json(&deep.to_json()), Ok(deep));
     // Empty lists and empty objects are the same as absent ones.
     let mut empty = RelayInformation::default();

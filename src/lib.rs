@@ -60,10 +60,10 @@ mod prelude {
 pub use crypto::sha256;
 pub use error::{ParseError, Rejection};
 pub use protocol::{
-    AuthEvent, ClientMessage, Event, Fee, Fees, Filter, Filters, InvalidSignature, KindClass,
-    Limitation, NegentropyMessage, NotAuthEvent, RawJson, RelayInformation, RelayMessage,
-    SortedSet, SubscriptionId, Tag, TagName, UnsignedEvent, VerifyError, event_id,
-    verify_signature,
+    AuthEvent, ClientMessage, Event, Fee, Fees, Filter, FilterExtraName, Filters, InvalidSignature,
+    KindClass, Limitation, NegentropyMessage, NotAuthEvent, RawJson, RelayInformation,
+    RelayInformationExtraName, RelayMessage, SortedSet, SubscriptionId, Tag, TagName,
+    UnsignedEvent, VerifyError, event_id, verify_signature,
 };
 
 #[cfg(doctest)]

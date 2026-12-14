@@ -1,4 +1,52 @@
 use crate::prelude::*;
+
+// Filters and relay information have different sets of reserved names.
+// Use the same field lookup for constructing an extra name and decoding it.
+macro_rules! extra_name {
+    ($(#[$attr:meta])* $name:ident, $field:ident) => {
+        $(#[$attr])*
+        #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub struct $name(String);
+
+        impl $name {
+            /// Check the name, returning [`ParseError::ReservedFieldName`]
+            /// if the object already has a field for it.
+            pub fn new(name: impl Into<String>) -> Result<Self, ParseError> {
+                let name = name.into();
+                if $field(&name).is_some() {
+                    return Err(ParseError::ReservedFieldName);
+                }
+                Ok(Self(name))
+            }
+
+            /// The member name as a string slice.
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl core::str::FromStr for $name {
+            type Err = ParseError;
+
+            fn from_str(name: &str) -> Result<Self, ParseError> {
+                Self::new(name)
+            }
+        }
+
+        impl core::borrow::Borrow<str> for $name {
+            fn borrow(&self) -> &str {
+                self.as_str()
+            }
+        }
+
+        impl core::fmt::Display for $name {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+    };
+}
+
 mod client_message;
 mod event;
 mod filter;
@@ -12,8 +60,10 @@ pub use event::{
     AuthEvent, Event, InvalidSignature, KindClass, NotAuthEvent, Tag, UnsignedEvent, VerifyError,
     event_id, verify_signature,
 };
-pub use filter::{Filter, Filters, TagName};
-pub use information::{Fee, Fees, Limitation, RawJson, RelayInformation};
+pub use filter::{Filter, FilterExtraName, Filters, TagName};
+pub use information::{
+    Fee, Fees, Limitation, RawJson, RelayInformation, RelayInformationExtraName,
+};
 pub use relay_message::RelayMessage;
 pub use sorted_set::SortedSet;
 pub use subscription::SubscriptionId;

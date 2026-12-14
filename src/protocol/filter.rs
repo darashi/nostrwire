@@ -33,12 +33,12 @@ pub struct Filter {
     /// Members that NIP-01 and NIP-50 do not define, in the order received,
     /// with their values as written. These include `#` fields whose name is
     /// not one ASCII letter, such as `#ab`, and a member that appears twice
-    /// is kept twice. [`Filter::matches`] ignores them; an application may
+    /// is kept twice. [`Filter::matches`] ignores them. An application may
     /// reject a filter that has any, or pass them on.
     ///
-    /// Encoding writes them after the other fields, in order, except a member
-    /// named like one of them, such as `kinds` or `#t`, which is not written:
-    /// set the field instead.
+    /// Encoding writes all of them after the other fields, in order.
+    /// [`FilterExtraName`] reserves names such as `kinds` and `#t` for their
+    /// dedicated fields.
     ///
     /// ```
     /// use nostrwire::{Filter, RawJson};
@@ -59,7 +59,34 @@ pub struct Filter {
     // filters and a B-tree allocates a node of eleven entries even for one
     // member, nearly doubling what a REQ of filters with one unknown member
     // each allocates.
-    pub extra: Vec<(String, RawJson)>,
+    pub extra: Vec<(FilterExtraName, RawJson)>,
+}
+
+extra_name! {
+    /// A name in [`Filter::extra`]. The filter reserves `ids`, `authors`,
+    /// `kinds`, `since`, `until`, `limit`, `search` and `#` followed by one
+    /// ASCII letter. For example, `#t` belongs in [`Filter::tags`] under
+    /// the tag name `t`, while `#topic` is an extra member.
+    ///
+    /// ```
+    /// use nostrwire::{Filter, FilterExtraName, RawJson};
+    ///
+    /// let mut filter = Filter::default();
+    /// filter.extra.push(("region".parse().unwrap(), RawJson::new(r#""JP""#).unwrap()));
+    /// assert_eq!(filter.to_json(), r#"{"region":"JP"}"#);
+    /// assert!(FilterExtraName::new("kinds").is_err());
+    /// assert!(FilterExtraName::new("#t").is_err());
+    /// assert!(FilterExtraName::new("#topic").is_ok());
+    /// ```
+    ///
+    /// Each entry in [`Filter::extra`] requires a checked name.
+    ///
+    /// ```compile_fail,E0308
+    /// let mut filter = nostrwire::Filter::default();
+    /// let name = String::from("region");
+    /// filter.extra.push((name, nostrwire::RawJson::new(r#""JP""#).unwrap()));
+    /// ```
+    FilterExtraName, field
 }
 
 /// The name of a single-letter tag condition in a [`Filter`]: one ASCII
@@ -343,10 +370,8 @@ impl Filter {
             quote(out, search);
         }
         for (name, value) in &self.extra {
-            if !is_field(name) {
-                field(out, name);
-                out.push_str(value.as_str());
-            }
+            field(out, name.as_str());
+            out.push_str(value.as_str());
         }
         if first {
             out.push('{');
@@ -365,42 +390,54 @@ impl Filter {
         };
         parser.object(Parser::string, |p, name| {
             let f = &mut filter;
-            match &*name {
-                "ids" => seen.set(0, &mut f.ids, || keys(p)),
-                "authors" => seen.set(1, &mut f.authors, || keys(p)),
-                "kinds" => seen.set(2, &mut f.kinds, || {
+            match field(&name) {
+                Some(Field::Ids) => seen.set(0, &mut f.ids, || keys(p)),
+                Some(Field::Authors) => seen.set(1, &mut f.authors, || keys(p)),
+                Some(Field::Kinds) => seen.set(2, &mut f.kinds, || {
                     let kinds: Vec<u16> = p.collect(Parser::integer::<u16, 1>)?;
                     Ok(Some(kinds.into()))
                 }),
-                "since" => seen.set(3, &mut f.since, || p.integer::<_, 10>().map(Some)),
-                "until" => seen.set(4, &mut f.until, || p.integer::<_, 10>().map(Some)),
-                "limit" => seen.set(5, &mut f.limit, || p.integer::<_, 3>().map(Some)),
-                "search" => seen.set(6, &mut f.search, || read_string(p).map(Some)),
-                _ => match name.strip_prefix('#').map(TagName::new) {
-                    Some(Ok(tag)) => {
-                        seen.insert(7 + tag.index())?;
-                        let values: Vec<String> = p.collect(read_string)?;
-                        f.tags.insert(tag, values.into());
-                        Ok(())
-                    }
-                    _ => {
-                        let value = RawJson(p.raw(depth)?.to_owned());
-                        f.extra.push((name.into_owned(), value));
-                        Ok(())
-                    }
-                },
+                Some(Field::Since) => seen.set(3, &mut f.since, || p.integer::<_, 10>().map(Some)),
+                Some(Field::Until) => seen.set(4, &mut f.until, || p.integer::<_, 10>().map(Some)),
+                Some(Field::Limit) => seen.set(5, &mut f.limit, || p.integer::<_, 3>().map(Some)),
+                Some(Field::Search) => seen.set(6, &mut f.search, || read_string(p).map(Some)),
+                Some(Field::Tag(tag)) => {
+                    seen.insert(7 + tag.index())?;
+                    let values: Vec<String> = p.collect(read_string)?;
+                    f.tags.insert(tag, values.into());
+                    Ok(())
+                }
+                None => {
+                    let value = RawJson(p.raw(depth)?.to_owned());
+                    f.extra.push((FilterExtraName(name.into_owned()), value));
+                    Ok(())
+                }
             }
         })?;
         Ok(filter)
     }
 }
 
-// Whether a member of this name is read into a field of a filter.
-fn is_field(name: &str) -> bool {
-    matches!(
-        name,
-        "ids" | "authors" | "kinds" | "since" | "until" | "limit" | "search"
-    ) || name
-        .strip_prefix('#')
-        .is_some_and(|tag| TagName::new(tag).is_ok())
+enum Field {
+    Ids,
+    Authors,
+    Kinds,
+    Since,
+    Until,
+    Limit,
+    Search,
+    Tag(TagName),
+}
+
+fn field(name: &str) -> Option<Field> {
+    Some(match name {
+        "ids" => Field::Ids,
+        "authors" => Field::Authors,
+        "kinds" => Field::Kinds,
+        "since" => Field::Since,
+        "until" => Field::Until,
+        "limit" => Field::Limit,
+        "search" => Field::Search,
+        _ => Field::Tag(TagName::new(name.strip_prefix('#')?).ok()?),
+    })
 }

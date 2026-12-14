@@ -83,7 +83,7 @@ Create one `nostrwire::relay::Connection::default()` per client socket.
 
 At EOF, call `connection.receive_eof()`. Write any bytes it returns before closing the socket. It returns bytes only for a partial HTTP request.
 
-`RelayInformation::default()` with its fields set builds the NIP-11 document. Every field is optional. The `pubkey` and `self_pubkey` fields are bytes, so they encode as the hex keys that NIP-11 requires. `extra` holds members that the type does not model, such as `relay_countries`, each a `RawJson` value that is checked when built, so the document always encodes to valid JSON.
+`RelayInformation::default()` with its fields set builds the NIP-11 document. Every field is optional. The `pubkey` and `self_pubkey` fields are bytes, so they encode as the hex keys that NIP-11 requires. [Extra JSON members](#extra-json-members) such as `relay_countries` go in `RelayInformation::extra`.
 
 ### Send to a client
 
@@ -196,7 +196,7 @@ To read a relay's NIP-11 document before connecting, or instead, create one `nos
 | `Refused { status, headers }` | The relay answered with a final HTTP status other than 200, such as 404 or a redirect with a `location` header. Close the socket. Interim 1xx responses before it are skipped. |
 | `Failed { error, .. }` | The response is malformed, EOF cut it short, or it has a `Content-Encoding` other than `identity`, which nostrwire does not decode. A body larger than `max_message_bytes` fails with `error.code` 1009. Close the socket. |
 
-The body may have a `Content-Length`, use the chunked transfer coding or end at EOF. Its `Content-Type` is not checked, because relays also send `application/json`. Parsing is lenient, because NIP-11 has clients ignore what they do not understand. A field of the wrong type, such as a number for `name` or a key that is not lowercase hex, reads as absent. Members of the document that the type does not model, such as `relay_countries` from older relays, are kept in `extra` as written. Unknown members inside `limitation`, `fees` or a fee are dropped.
+The body may have a `Content-Length`, use the chunked transfer coding or end at EOF. Its `Content-Type` is not checked, because relays also send `application/json`. Parsing is lenient, because NIP-11 has clients ignore what they do not understand. A field of the wrong type, such as a number for `name` or a key that is not lowercase hex, reads as absent. The parser keeps unknown top-level members in [`extra`](#extra-json-members) and drops unknown members inside `limitation`, `fees` or a fee.
 
 ```rust,no_run
 use nostrwire::client::{Connection, Received};
@@ -288,11 +288,41 @@ When using a WebSocket implementation that handles text messages, use the JSON f
 
 ## Match events and IDs
 
-`Filter::matches(&event)` checks the NIP-01 conditions: IDs, authors, kinds, `since`, `until` and single-letter tags. It ignores `limit`, which applies to the initial query, and `search`, whose meaning NIP-50 leaves to the relay. A `REQ` matches an event when any of its filters does, which `Filters::matches(&event)` checks. NIP-01 sets no minimum number of filters, so a `REQ` or `COUNT` may arrive with none; it matches nothing, and a relay answers with `EOSE` alone or a count of zero. A relay can adjust a request's filters in place, through `filters.iter_mut()` to cap `limit` or `filters.retain(..)` to drop some, and `Filters::to_json` encodes them as the JSON array that storage often takes. `Filter::tags` maps a `TagName`, one ASCII letter, to the accepted values, a `SortedSet` of strings, sorted without duplicates as `ids`, `authors` and `kinds` are too, and an event matches when one of its tags with that name has an accepted first value. The values of `#e` and `#p` are strings like any other, compared as written, so filters from the wild parse even when they are not lowercase hex. `ids` and `authors` are bytes and must be lowercase hex. `Filter::to_json` encodes the tag conditions as `"#t":[...]` fields in ASCII order of the letter, and `Filter::from_json` decodes them. Parsing accepts fields that NIP-01 and NIP-50 do not define, including `#` fields whose name is not one letter, because clients send extensions that a relay may not know. It keeps them in `Filter::extra` in the order received, with their values as written, so an application can reject a misspelled field or pass extensions on; `matches` ignores them and `to_json` writes them back.
+`Filter::matches(&event)` checks the NIP-01 conditions: IDs, authors, kinds, `since`, `until` and single-letter tags. It ignores `limit`, which applies to the initial query, and `search`, whose meaning NIP-50 leaves to the relay. A `REQ` matches an event when any of its filters does, which `Filters::matches(&event)` checks. NIP-01 sets no minimum number of filters, so a `REQ` or `COUNT` may arrive with none; it matches nothing, and a relay answers with `EOSE` alone or a count of zero.
+
+A relay can adjust a request's filters in place, through `filters.iter_mut()` to cap `limit` or `filters.retain(..)` to drop some, and `Filters::to_json` encodes them as the JSON array that storage often takes.
+
+`Filter::tags` maps a `TagName`, one ASCII letter, to the accepted values, a `SortedSet` of strings, sorted without duplicates as `ids`, `authors` and `kinds` are too, and an event matches when one of its tags with that name has an accepted first value. The values of `#e` and `#p` are strings like any other, compared as written, so filters from the wild parse even when they are not lowercase hex. `ids` and `authors` are bytes and must be lowercase hex. `Filter::to_json` encodes the tag conditions as `"#t":[...]` fields in ASCII order of the letter, and `Filter::from_json` decodes them. Unknown fields, including `#topic`, go in [`Filter::extra`](#extra-json-members). An application can reject a misspelled field or pass extensions on.
 
 `KindClass::of(event.kind)` classifies a kind as NIP-01 does: `Regular`, `Replaceable`, `Ephemeral` or `Addressable`. nostrwire treats the kinds that NIP-01 leaves undefined as regular, as relays do.
 
 `nostrwire::hex::encode` and `nostrwire::hex::decode::<32>` convert IDs, public keys and signatures to and from the lowercase hex that NIP-01 requires. `nostrwire::sha256` hashes other data, such as a file for a NIP-94 `x` tag, without the SHA extensions that the `sha2` crate uses where the processor has them.
+
+## Extra JSON members
+
+`Filter` and `RelayInformation` keep unknown JSON members in `extra`. Each value is a `RawJson` that preserves the JSON text without surrounding whitespace. `to_json()` writes all extra members after the dedicated fields.
+
+| Field | Key type | Behavior |
+| --- | --- | --- |
+| `Filter::extra` | `FilterExtraName` | Keeps extra members in order, including repeated names. `Filter::matches` ignores them. |
+| `RelayInformation::extra` | `RelayInformationExtraName` | The parser rejects duplicate top-level names. The map accepts `&str` for lookups. |
+
+Each key type reserves the names its object handles directly. For example, a filter reserves `kinds` and single-letter tag conditions such as `#t`. A relay information document reserves `name` and `supported_nips`. Both `new` and `.parse()` return `ParseError::ReservedFieldName` for a reserved name.
+
+```rust
+use nostrwire::{Filter, ParseError, RawJson, RelayInformation};
+
+let mut filter = Filter::default();
+filter.kinds = Some([1].into());
+filter.extra.push(("region".parse()?, RawJson::new(r#""JP""#)?));
+assert_eq!(filter.to_json(), r#"{"kinds":[1],"region":"JP"}"#);
+assert_eq!(Filter::from_json(&filter.to_json())?, filter);
+
+let information = RelayInformation::from_json(r#"{"name":"example","relay_countries":["JP"]}"#)?;
+assert_eq!(information.name.as_deref(), Some("example"));
+assert_eq!(information.extra["relay_countries"].as_str(), r#"["JP"]"#);
+# Ok::<(), ParseError>(())
+```
 
 ## Protocol extensions
 

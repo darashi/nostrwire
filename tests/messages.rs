@@ -1,12 +1,13 @@
 use nostrwire::{
-    AuthEvent, ClientMessage, Event, Filter, Filters, KindClass, NegentropyMessage, ParseError,
-    RawJson, Rejection, RelayMessage, SortedSet, SubscriptionId, Tag, TagName, UnsignedEvent,
+    AuthEvent, ClientMessage, Event, Filter, FilterExtraName, Filters, KindClass,
+    NegentropyMessage, ParseError, RawJson, Rejection, RelayMessage, SortedSet, SubscriptionId,
+    Tag, TagName, UnsignedEvent,
 };
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-fn raw(text: &str) -> RawJson {
-    RawJson::new(text).unwrap()
+fn extra(name: &str, text: &str) -> (FilterExtraName, RawJson) {
+    (name.parse().unwrap(), RawJson::new(text).unwrap())
 }
 
 fn sid(id: &str) -> SubscriptionId {
@@ -136,10 +137,10 @@ fn filters_round_trip_through_json() {
         Filter {
             kinds: Some([1].into()),
             extra: vec![
-                ("x".into(), raw("2")),
-                ("#ab".into(), raw(r#"{"y":[null]}"#)),
-                ("#1".into(), raw("[3]")),
-                ("#".into(), raw(r#""z""#)),
+                extra("x", "2"),
+                extra("#ab", r#"{"y":[null]}"#),
+                extra("#1", "[3]"),
+                extra("#", r#""z""#),
             ],
             ..Filter::default()
         }
@@ -151,7 +152,7 @@ fn filters_round_trip_through_json() {
     );
     assert_eq!(Filter::from_json(&json), Ok(filter));
     let mut full = full_filter();
-    full.extra = vec![("x".into(), raw("[1, 2]")), ("x".into(), raw("{}"))];
+    full.extra = vec![extra("x", "[1, 2]"), extra("x", "{}")];
     let json = full.to_json();
     assert_eq!(Filter::from_json(&json), Ok(full), "{json}");
     assert_eq!(
@@ -236,7 +237,7 @@ fn tag_names_are_one_letter_and_other_tag_fields_are_kept_as_extra() {
         assert_eq!(
             filter,
             Filter {
-                extra: vec![(format!("#{invalid}"), raw("[]"))],
+                extra: vec![extra(&format!("#{invalid}"), "[]")],
                 ..Filter::default()
             },
             "{invalid}"
@@ -251,27 +252,36 @@ fn tag_names_are_one_letter_and_other_tag_fields_are_kept_as_extra() {
 fn extra_member_names_are_escaped_when_written() {
     let text = r#"{"a\"b":1,"c\u0001\\":[2]}"#;
     let filter = Filter::from_json(text).unwrap();
-    assert_eq!(filter.extra[0].0, "a\"b");
-    assert_eq!(filter.extra[1].0, "c\u{1}\\");
+    assert_eq!(filter.extra[0].0.as_str(), "a\"b");
+    assert_eq!(filter.extra[1].0.as_str(), "c\u{1}\\");
     assert_eq!(filter.to_json(), text);
     assert_eq!(Filter::from_json(&filter.to_json()).unwrap(), filter);
 }
 
 #[test]
-fn extra_members_named_like_fields_are_not_written() {
-    let mut filter = Filter {
+fn filter_extra_names_exclude_fields_and_tag_conditions() {
+    for name in [
+        "ids", "authors", "kinds", "since", "until", "limit", "search",
+    ] {
+        assert_eq!(
+            FilterExtraName::new(name),
+            Err(ParseError::ReservedFieldName)
+        );
+    }
+    for letter in ('a'..='z').chain('A'..='Z') {
+        assert_eq!(
+            format!("#{letter}").parse::<FilterExtraName>(),
+            Err(ParseError::ReservedFieldName)
+        );
+    }
+    let filter = Filter {
         kinds: Some([1].into()),
+        extra: vec![extra("#tt", "[3]"), extra("name", "true")],
         ..Filter::default()
     };
-    for name in [
-        "ids", "authors", "kinds", "since", "until", "limit", "search", "#t", "#Z",
-    ] {
-        filter.extra.push((name.into(), raw("[2]")));
-    }
-    filter.extra.push(("#tt".into(), raw("[3]")));
     let json = filter.to_json();
-    assert_eq!(json, r##"{"kinds":[1],"#tt":[3]}"##);
-    assert!(Filter::from_json(&json).is_ok());
+    assert_eq!(json, r##"{"kinds":[1],"#tt":[3],"name":true}"##);
+    assert_eq!(Filter::from_json(&json), Ok(filter));
 }
 
 #[test]
@@ -700,7 +710,7 @@ fn a_repeated_member_is_an_error_only_where_it_is_read() {
     let req = r##"["REQ","s",{"#ab":1,"#ab":2,"kinds":[1]}]"##;
     let filter = Filter {
         kinds: Some([1].into()),
-        extra: vec![("#ab".into(), raw("1")), ("#ab".into(), raw("2"))],
+        extra: vec![extra("#ab", "1"), extra("#ab", "2")],
         ..Filter::default()
     };
     assert_eq!(
