@@ -5,6 +5,37 @@ use core::fmt::Write;
 
 pub(crate) type Result<T> = core::result::Result<T, ParseError>;
 
+/// One JSON value kept as text for an extra member of a
+/// [`Filter`](crate::Filter) or [`RelayInformation`](crate::RelayInformation).
+///
+/// Each value may span up to 32 levels, counting the value itself as level
+/// one. Enclosing objects and messages do not count. Values compare as written.
+///
+/// ```
+/// use nostrwire::RawJson;
+///
+/// let countries = RawJson::new(r#" ["JP", "US"] "#).unwrap();
+/// assert_eq!(countries.as_str(), r#"["JP", "US"]"#);
+/// for invalid in ["", r#"["JP""#, "1 2", "JP"] {
+///     assert!(RawJson::new(invalid).is_err());
+/// }
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawJson(String);
+
+impl RawJson {
+    /// Check that `text` is one JSON value and keep it without surrounding
+    /// whitespace. Otherwise return the [`ParseError`] that names the problem.
+    pub fn new(text: &str) -> core::result::Result<Self, ParseError> {
+        decode(text, Parser::raw)
+    }
+
+    /// The JSON text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 // Flags the special bytes of eight little-endian bytes: control characters,
 // quotes and backslashes. Subtracting sets the high bit of a byte below the
 // subtrahend, and bytes that had it set already are not special. A borrow can
@@ -487,12 +518,11 @@ impl<'a> Parser<'a> {
         }
     }
 
-    // The text of a value, nested at `depth`, checked as skip_value does.
-    pub(crate) fn raw(&mut self, depth: u8) -> Result<&'a str> {
-        self.space();
+    // Count levels from the extra value wherever it appears.
+    pub(crate) fn raw(&mut self) -> Result<RawJson> {
         let start = self.rest;
-        self.skip_value(depth)?;
-        Ok(&start[..start.len() - self.rest.len()])
+        self.skip_value(1)?;
+        Ok(RawJson(start[..start.len() - self.rest.len()].to_owned()))
     }
 
     // Reads a value nested at `depth` with `read`, for the fields that a spec

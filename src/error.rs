@@ -15,6 +15,8 @@ pub enum ParseError {
     /// The text is not JSON that nostrwire reads: a syntax error, a repeated
     /// member that nostrwire reads, such as a second `kinds` in a filter,
     /// nesting deeper than 32 levels or an escaped surrogate without its pair.
+    /// Each [`RawJson`](crate::RawJson) extra value counts as level one
+    /// regardless of where it appears.
     /// A repeated member that nostrwire skips, such as an unknown member of
     /// an event, is not an error. The reason names the problem.
     Json(&'static str),

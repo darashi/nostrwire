@@ -380,10 +380,15 @@ fn relay_information_extra_names_exclude_document_fields() {
 
 #[test]
 fn encoding_writes_each_member_once_and_parses_back() {
-    // Extra members are checked as nested in the document, so the deepest
-    // one that RawJson accepts still parses there.
+    // An empty array fits at level 32, but cannot hold another value.
     let nested = |depth: usize| format!("{}{}", "[".repeat(depth), "]".repeat(depth));
-    assert!(RawJson::new(&nested(33)).is_err());
+    let too_deep = nested(33);
+    let error = ParseError::Json("nesting limit exceeded");
+    assert_eq!(RawJson::new(&too_deep), Err(error));
+    assert_eq!(
+        RelayInformation::from_json(&format!(r#"{{"deep":{too_deep}}}"#)),
+        Err(error)
+    );
     let mut deep = RelayInformation::default();
     deep.extra
         .insert("deep".parse().unwrap(), RawJson::new(&nested(32)).unwrap());

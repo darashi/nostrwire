@@ -162,6 +162,40 @@ fn filters_round_trip_through_json() {
 }
 
 #[test]
+fn extra_value_depth_is_independent_of_the_enclosing_message() {
+    // The 31 arrays and the number inside them use all 32 levels.
+    let value = format!("{}0{}", "[".repeat(31), "]".repeat(31));
+    let filter = Filter {
+        extra: vec![extra("deep", &value)],
+        ..Filter::default()
+    };
+    assert_eq!(Filter::from_json(&filter.to_json()), Ok(filter.clone()));
+    let filters = Filters::from(filter.clone());
+    assert_eq!(Filters::from_json(&filters.to_json()), Ok(filters));
+
+    let too_deep = format!("[{value}]");
+    let error = ParseError::Json("nesting limit exceeded");
+    assert_eq!(RawJson::new(&too_deep), Err(error));
+    let invalid = format!(r#"{{"deep":{too_deep}}}"#);
+    assert_eq!(Filter::from_json(&invalid), Err(error));
+    assert_eq!(Filters::from_json(&format!("[{invalid}]")), Err(error));
+    for message in [
+        ClientMessage::req(sid("s"), filter.clone()),
+        ClientMessage::count(sid("s"), filter.clone()),
+        ClientMessage::NegOpen {
+            subscription: sid("s"),
+            filter,
+            message: negentropy(&[0x61]),
+        },
+    ] {
+        let json = message.to_json();
+        assert_eq!(ClientMessage::parse(&json), Ok(message), "{json}");
+        let invalid = json.replace(&value, &too_deep);
+        assert_eq!(ClientMessage::parse(&invalid).unwrap_err().error, error);
+    }
+}
+
+#[test]
 fn client_messages_encode_as_nip01_json() {
     let filter = Filter {
         kinds: Some([1].into()),

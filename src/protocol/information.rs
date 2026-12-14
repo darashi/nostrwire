@@ -1,7 +1,7 @@
 use super::{read_hex, read_string};
 use crate::ParseError;
 use crate::crypto::Hex;
-use crate::json::{self, Parser, Seen, quote};
+use crate::json::{self, Parser, RawJson, Seen, quote};
 use crate::prelude::*;
 use alloc::collections::{BTreeMap, BTreeSet};
 use core::fmt::{Display, Write};
@@ -215,42 +215,6 @@ impl Fee {
     }
 }
 
-/// One JSON value kept as text, such as a [`RelayInformation`] member that the
-/// type does not model.
-///
-/// The text is checked when the value is built, so a document with such
-/// members still encodes to JSON that parses. Values compare as written.
-///
-/// ```
-/// use nostrwire::RawJson;
-///
-/// let countries = RawJson::new(r#" ["JP", "US"] "#).unwrap();
-/// assert_eq!(countries.as_str(), r#"["JP", "US"]"#);
-/// for invalid in ["", r#"["JP""#, "1 2", "JP"] {
-///     assert!(RawJson::new(invalid).is_err());
-/// }
-/// ```
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RawJson(pub(crate) String);
-
-impl RawJson {
-    /// Check that `text` is one JSON value and keep it without surrounding
-    /// whitespace. Otherwise return the [`ParseError`] that names the problem.
-    pub fn new(text: &str) -> Result<Self, ParseError> {
-        // Checked as the value of a document member, one level deeper than
-        // alone.
-        let mut parser = Parser::new(text);
-        let value = parser.raw(1)?;
-        parser.end()?;
-        Ok(Self(value.to_owned()))
-    }
-
-    /// The JSON text.
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
 // Writes the members of a JSON object.
 struct Object<'a> {
     out: &'a mut String,
@@ -405,8 +369,7 @@ impl RelayInformation {
             let info = &mut information;
             let Some(field) = field(&name) else {
                 let name = RelayInformationExtraName(name.into_owned());
-                let value = RawJson(p.raw(1)?.to_owned());
-                return match info.extra.insert(name, value) {
+                return match info.extra.insert(name, p.raw()?) {
                     Some(_) => Err(json::DUPLICATE),
                     None => Ok(()),
                 };

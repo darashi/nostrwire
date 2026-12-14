@@ -272,9 +272,9 @@ impl ClientMessage {
                         if filters.len() == limits.max_filters {
                             return Err(ParseError::TooManyFilters);
                         }
-                        filters.push(Filter::read(p, 1)?);
+                        filters.push(Filter::read(p)?);
                     }
-                    (2, Ok("NEG-OPEN")) => filter = Ok(Filter::read(p, 1)?),
+                    (2, Ok("NEG-OPEN")) => filter = Ok(Filter::read(p)?),
                     (3, Ok("NEG-OPEN")) | (2, Ok("NEG-MSG")) => message = Ok(read_negentropy(p)?),
                     _ => p.skip_value(1)?,
                 }

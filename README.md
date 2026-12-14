@@ -309,6 +309,8 @@ A relay can adjust a request's filters in place, through `filters.iter_mut()` to
 
 Each key type reserves the names its object handles directly. For example, a filter reserves `kinds` and single-letter tag conditions such as `#t`. A relay information document reserves `name` and `supported_nips`. Both `new` and `.parse()` return `ParseError::ReservedFieldName` for a reserved name.
 
+Each `RawJson` value has its own limit of 32 levels, counting the value itself as level one. A number inside 31 nested arrays fits, whether the filter stands alone or appears in a filter list, `REQ`, `COUNT` or `NEG-OPEN`.
+
 ```rust
 use nostrwire::{Filter, ParseError, RawJson, RelayInformation};
 

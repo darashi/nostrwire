@@ -61,9 +61,7 @@ pub use event::{
     event_id, verify_signature,
 };
 pub use filter::{Filter, FilterExtraName, Filters, TagName};
-pub use information::{
-    Fee, Fees, Limitation, RawJson, RelayInformation, RelayInformationExtraName,
-};
+pub use information::{Fee, Fees, Limitation, RelayInformation, RelayInformationExtraName};
 pub use relay_message::RelayMessage;
 pub use sorted_set::SortedSet;
 pub use subscription::SubscriptionId;

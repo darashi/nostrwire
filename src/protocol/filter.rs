@@ -1,7 +1,7 @@
-use super::{Event, RawJson, SortedSet, read_hex, read_string, write_strings};
+use super::{Event, SortedSet, read_hex, read_string, write_strings};
 use crate::ParseError;
 use crate::crypto::Hex;
-use crate::json::{self, Parser, Seen, quote};
+use crate::json::{self, Parser, RawJson, Seen, quote};
 use crate::prelude::*;
 use alloc::collections::BTreeMap;
 use core::fmt::{self, Write};
@@ -207,7 +207,7 @@ impl Filters {
 
     /// Decode a JSON array of filters, which may be empty.
     pub fn from_json(text: &str) -> Result<Self, ParseError> {
-        json::decode(text, |parser| parser.collect(|p| Filter::read(p, 1))).map(Self)
+        json::decode(text, |parser| parser.collect(Filter::read)).map(Self)
     }
 }
 
@@ -308,7 +308,7 @@ impl Filter {
     /// one ASCII letter, are accepted, because clients send extensions that a
     /// relay may not know, and kept in [`Filter::extra`] as written.
     pub fn from_json(text: &str) -> Result<Self, ParseError> {
-        json::decode(text, |parser| Self::read(parser, 0))
+        json::decode(text, Self::read)
     }
 
     pub(crate) fn write_json(&self, out: &mut String) {
@@ -379,11 +379,9 @@ impl Filter {
         out.push('}');
     }
 
-    // The filter object at the parser, nested at `depth`.
-    pub(super) fn read(parser: &mut Parser<'_>, depth: u8) -> json::Result<Self> {
+    pub(super) fn read(parser: &mut Parser<'_>) -> json::Result<Self> {
         let mut filter = Self::default();
         let mut seen = Seen::default();
-        let depth = depth + 1;
         let keys = |p: &mut Parser<'_>| {
             let keys: Vec<[u8; 32]> = p.collect(read_hex)?;
             Ok(Some(keys.into()))
@@ -408,8 +406,7 @@ impl Filter {
                     Ok(())
                 }
                 None => {
-                    let value = RawJson(p.raw(depth)?.to_owned());
-                    f.extra.push((FilterExtraName(name.into_owned()), value));
+                    f.extra.push((FilterExtraName(name.into_owned()), p.raw()?));
                     Ok(())
                 }
             }
