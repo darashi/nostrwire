@@ -292,6 +292,7 @@ fn hosts_must_be_valid_authorities() {
         "127.0.0.1",
         "[::1]",
         "[::1]:443",
+        "[::ffff:192.0.2.1]:443",
         "a-b_c~1!$&'()*+,;=",
     ] {
         let request = REQUEST.replace("example.org", host);
@@ -307,6 +308,9 @@ fn hosts_must_be_valid_authorities() {
         "user@example.org",
         "a%20b",
         "[1.2.3.4]",
+        "[:::]",
+        "[1:2]:8080",
+        "[::ffff:192.0.2.256]",
         "[::1",
         "[::1]x",
         ":80",

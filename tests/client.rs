@@ -118,6 +118,12 @@ fn urls_become_the_request_target_host_and_address() {
         ("ws://[::1]:8080/a/b", "/a/b", "[::1]:8080", ("::1", 8080)),
         ("wss://[::1]", "/", "[::1]", ("::1", 443)),
         (
+            "wss://[2001:0DB8::1]:8443/",
+            "/",
+            "[2001:0DB8::1]:8443",
+            ("2001:0DB8::1", 8443),
+        ),
+        (
             "ws://relay.example:/",
             "/",
             "relay.example",
@@ -171,6 +177,9 @@ fn urls_become_the_request_target_host_and_address() {
         ),
         ("ws://[1.2.3.4]/", "invalid IPv6 host"),
         ("ws://[]/", "invalid IPv6 host"),
+        ("ws://[:::]/", "invalid IPv6 host"),
+        ("ws://[1:2]:8080/", "invalid IPv6 host"),
+        ("ws://[2001::db8::1]/", "invalid IPv6 host"),
         ("ws://h\\x/", "invalid host"),
         ("ws://h%2fx/", "invalid host"),
         ("ws://h^x/", "invalid host"),

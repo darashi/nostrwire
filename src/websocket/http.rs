@@ -134,12 +134,7 @@ pub(crate) fn authority(text: &str) -> Result<Authority<'_>, AuthorityError> {
     let (host, port) = match text.strip_prefix('[') {
         Some(literal) => literal
             .split_once(']')
-            .filter(|(host, _)| {
-                host.contains(':')
-                    && host
-                        .bytes()
-                        .all(|c| c.is_ascii_hexdigit() || b":.".contains(&c))
-            })
+            .filter(|(host, _)| host.parse::<core::net::Ipv6Addr>().is_ok())
             .ok_or(AuthorityError::InvalidIpv6)?,
         None => {
             let (host, port) = text.split_at(text.find(':').unwrap_or(text.len()));
