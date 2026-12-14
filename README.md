@@ -8,7 +8,7 @@ nostrwire converts between socket bytes and Nostr messages, for relays and for c
 - `no_std`: uses only `core` and `alloc`, with no dependencies and no `unsafe` code. Builds for `wasm32-unknown-unknown` and for bare-metal targets with atomic compare-and-swap, such as `riscv32imac-unknown-none-elf`. Requires Rust 1.88.
 - Handles the HTTP upgrade, WebSocket framing and permessage-deflate (RFC 6455, RFC 7692) on both sides, compressing by default.
 - Covers NIP-01 messages, filters and filter matching, BIP-340 signature verification, and NIPs 11, 42, 45, 50, 67 and 77.
-- Makes malformed messages unrepresentable: an empty or overlong subscription ID, a malformed ID or key and an empty tag cannot be built, so nostrwire parses every message it encodes. Free text is not checked: an `OK` or `CLOSED` message needs the machine-readable prefix that NIP-01 requires, and the `#e` and `#p` values of a filter need the lowercase hex it requires.
+- The types rule out empty or overlong subscription IDs, malformed IDs and keys, and empty tags. Encoded messages parse back to equal values within the receiver's limits. Callers supply the machine-readable prefix for `OK` and `CLOSED` and lowercase hex for the `#e` and `#p` values of a filter.
 - Does not handle private keys. You sign events with a signer of your choice.
 
 ## How it works
@@ -281,6 +281,8 @@ fn authenticate(
 A NIP-07 or NIP-46 signer takes `unsigned.to_json()` and returns the signed event. Read it with `Event::from_json`, check its public key, and call `Event::verify`.
 
 ## Messages without a WebSocket
+
+`ClientMessage::to_json` can encode any number of filters. `ClientMessage::parse` accepts up to 1000 per `REQ` or `COUNT`. To decode a larger request, use `ClientMessage::parse_with_limits` with `max_filters` set to at least the number of filters. The JSON functions leave message size limits to the WebSocket implementation.
 
 When using a WebSocket implementation that handles text messages, use the JSON functions directly. A relay uses `ClientMessage::parse` and `RelayMessage::to_json`. For a malformed message, `ClientMessage::parse` returns a `Rejection` with the `ParseError` and the `reply` to send. A client uses `ClientMessage::to_json` and `RelayMessage::parse`. Parsing checks the message structure. Use `Event::verify` to verify the event ID and BIP-340 signature. To verify an event held in another form, such as a database record, without building an `Event`, compare its ID with `event_id` of its signed fields, which is `None` when a tag is empty, and then call `verify_signature`. `Event::from_json` returns a `ParseError` whose variants name the problem and whose text fits after an `invalid: ` prefix.
 

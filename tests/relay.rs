@@ -164,32 +164,38 @@ fn signed_events_can_be_received_verified_and_sent() {
 
 #[test]
 fn requests_past_max_filters_are_closed_and_the_connection_stays_open() {
+    use nostrwire::Filter;
     use nostrwire::relay::{Connection, Received};
     use nostrwire::websocket::Limits;
 
     let request = |n: usize| format!(r#"["REQ","s",{}]"#, vec!["{}"; n].join(","));
     // The default allows 1000.
     assert!(ClientMessage::parse(&request(1000)).is_ok());
-    let rejection = ClientMessage::parse(&request(1001)).unwrap_err();
-    assert_eq!(rejection.error, ParseError::TooManyFilters);
-    assert_eq!(
-        rejection.reply,
-        RelayMessage::closed(sid("s"), "invalid: too many filters")
-    );
-    let count = format!(r#"["COUNT","s",{}]"#, vec!["{}"; 1001].join(","));
-    assert!(matches!(
-        ClientMessage::parse(&count),
-        Err(Rejection {
-            error: ParseError::TooManyFilters,
-            reply: RelayMessage::Closed { .. }
-        })
-    ));
+    let mut limits = Limits::default();
+    limits.max_filters = 1001;
+    let filters = vec![Filter::default(); limits.max_filters];
+    for message in [
+        ClientMessage::req(sid("s"), filters.clone()),
+        ClientMessage::count(sid("s"), filters),
+    ] {
+        let json = message.to_json();
+        assert_eq!(
+            ClientMessage::parse(&json),
+            Err(Rejection {
+                error: ParseError::TooManyFilters,
+                reply: RelayMessage::closed(sid("s"), "invalid: too many filters"),
+            })
+        );
+        assert_eq!(
+            ClientMessage::parse_with_limits(&json, &limits),
+            Ok(message)
+        );
+    }
     let mut unlimited = Limits::default();
     unlimited.max_filters = usize::MAX;
     assert!(ClientMessage::parse_with_limits(&request(5000), &unlimited).is_ok());
 
     // A connection applies its own limits and goes on reading.
-    let mut limits = Limits::default();
     limits.max_filters = 2;
     let (connection, _) = Connection::upgraded();
     let mut connection = connection.with_limits(limits);

@@ -151,10 +151,13 @@ impl ClientMessage {
         }
     }
 
-    /// Encode one WebSocket text message. [`ClientMessage::parse`] accepts
-    /// every encoded message and decodes it to an equal one. The types do not
-    /// check that the `#e` and `#p` values of a filter are lowercase hex, as
-    /// NIP-01 requires of a client.
+    /// Encode one WebSocket text message. [`Self::parse_with_limits`] decodes
+    /// it to an equal message if the number of filters in a `REQ` or `COUNT`
+    /// fits [`Limits::max_filters`]. [`Self::parse`] allows 1000 by default.
+    /// Encoding places no limit on the number of filters.
+    ///
+    /// The types do not check that the `#e` and `#p` values of a filter are
+    /// lowercase hex, as NIP-01 requires of a client.
     pub fn to_json(&self) -> String {
         let mut out = String::new();
         let command = |out: &mut String, name: &str, subscription: &str| {
@@ -221,8 +224,9 @@ impl ClientMessage {
     /// to check an event's signature. For [`Self::Auth`], also check freshness
     /// and the challenge and relay tags for this connection. A malformed
     /// message returns the [`ParseError`] together with the reply to send.
-    /// It applies the default [`Limits`]. [`relay::Connection`](crate::relay::Connection)
-    /// applies its own.
+    /// This applies the default [`Limits::max_filters`] to `REQ` and `COUNT`.
+    /// [`relay::Connection`](crate::relay::Connection) also enforces the
+    /// configured message size limit.
     pub fn parse(text: &str) -> Result<Self, Rejection> {
         Self::parse_with_limits(text, &Limits::default())
     }
