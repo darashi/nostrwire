@@ -303,7 +303,11 @@ impl ClientMessage {
                 let readable = error == json::DUPLICATE
                     && match command.as_deref() {
                         Some("EVENT" | "AUTH") => true, // rejected_event_id checks the whole object.
-                        Some("REQ" | "COUNT") => json::decode(text, |p| p.skip_value(0)).is_ok(),
+                        // Skip each element from depth 0 so that filter
+                        // members count from 1, as Filter::read counts them.
+                        Some("REQ" | "COUNT") => {
+                            json::decode(text, |p| p.array(|p| p.skip_value(0))).is_ok()
+                        }
                         _ => false,
                     };
                 if !readable {

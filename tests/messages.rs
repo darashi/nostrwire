@@ -783,6 +783,36 @@ fn an_invalid_filter_is_closed_and_unreadable_json_is_a_notice() {
             reply: RelayMessage::closed(sid("s"), "invalid: expected an array"),
         })
     );
+    // A repeated key leaves the reply a CLOSED when the rest of the message
+    // nests extra values as deeply as decoding allows.
+    let deep = format!("{}1{}", "[".repeat(31), "]".repeat(31));
+    for command in ["REQ", "COUNT"] {
+        let text = format!(r#"["{command}","s",{{"limit":1,"x":{deep}}}]"#);
+        assert!(ClientMessage::parse(&text).is_ok(), "{text}");
+        for text in [
+            format!(r#"["{command}","s",{{"limit":1,"limit":2,"x":{deep}}}]"#),
+            format!(r#"["{command}","s",{{"limit":1,"limit":2}},{{"x":{deep}}}]"#),
+        ] {
+            assert_eq!(
+                ClientMessage::parse(&text),
+                Err(Rejection {
+                    error: ParseError::Json("duplicate object key"),
+                    reply: RelayMessage::closed(sid("s"), "invalid: duplicate object key"),
+                }),
+                "{text}"
+            );
+        }
+        // One level deeper is unreadable, with or without the repeat.
+        let text = format!(r#"["{command}","s",{{"limit":1,"limit":2,"x":[{deep}]}}]"#);
+        assert_eq!(
+            ClientMessage::parse(&text),
+            Err(Rejection {
+                error: ParseError::Json("duplicate object key"),
+                reply: RelayMessage::notice("duplicate object key"),
+            }),
+            "{text}"
+        );
+    }
     // A repeated key does not hide a syntax error later in the message.
     for (text, reason) in [
         (
