@@ -72,6 +72,9 @@ pub enum Received {
     },
     /// A malformed Nostr message. Send the reply and continue.
     Invalid {
+        /// The decoded command, if readable. For example, a rejected `COUNT`
+        /// can get a `CLOSED` without ending a `REQ` with the same ID.
+        command: Option<String>,
         /// The reply to send: a `NOTICE`, an `OK` for an event whose ID could
         /// be read, or a `CLOSED` or `NEG-ERR` for the request's subscription.
         /// A `NEG-ERR` ends that NIP-77 session, so drop any state kept for it.
@@ -354,11 +357,15 @@ impl Connection {
                 }
                 Some(match event {
                     Event::Text(text) => {
-                        match ClientMessage::parse_with_limits(&text, &self.limits) {
+                        let mut command = None;
+                        match ClientMessage::decode(&text, &self.limits, &mut command) {
                             Ok(message) => Received::Message { message, text },
-                            Err(Rejection { error, reply }) => {
-                                Received::Invalid { reply, error, text }
-                            }
+                            Err(Rejection { error, reply }) => Received::Invalid {
+                                command: command.map(|name| name.into_owned()),
+                                reply,
+                                error,
+                                text,
+                            },
                         }
                     }
                     Event::Write(bytes) => Received::Write(bytes),

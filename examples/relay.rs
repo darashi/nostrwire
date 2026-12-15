@@ -48,12 +48,17 @@ impl Relay {
     }
 
     fn reply(&mut self, id: usize, reply: RelayMessage) {
-        if let RelayMessage::Closed { subscription, .. } = &reply
+        self.send(id, Outgoing::Messages(vec![reply]));
+    }
+
+    fn reject(&mut self, id: usize, command: Option<&str>, reply: RelayMessage) {
+        if command == Some("REQ")
+            && let RelayMessage::Closed { subscription, .. } = &reply
             && let Some(peer) = self.peers.get_mut(&id)
         {
             peer.subscriptions.remove(subscription);
         }
-        self.send(id, Outgoing::Messages(vec![reply]));
+        self.reply(id, reply);
     }
 
     fn publish(&mut self, id: usize, event: Event) {
@@ -210,7 +215,9 @@ fn serve(socket: &mut TcpStream, relay: &Mutex<Relay>, id: usize) -> io::Result<
         while let Some(received) = connection.receive(&mut input) {
             match received {
                 Received::Message { message, .. } => handle_message(relay, id, message),
-                Received::Invalid { reply, .. } => relay.lock().unwrap().reply(id, reply),
+                Received::Invalid { command, reply, .. } => {
+                    relay.lock().unwrap().reject(id, command.as_deref(), reply)
+                }
                 Received::Opened {
                     response, encoder, ..
                 } => {
@@ -402,7 +409,10 @@ mod tests {
         relay.publish(1, events[1].clone());
         assert!(subscriber.try_recv().is_err());
         let closed = RelayMessage::closed(notes, "invalid: bad filter");
-        relay.reply(2, closed.clone());
+        relay.reject(2, Some("COUNT"), closed.clone());
+        assert_eq!(messages(&subscriber), std::slice::from_ref(&closed));
+        assert!(relay.peers[&2].subscriptions.contains_key("notes"));
+        relay.reject(2, Some("REQ"), closed.clone());
         assert_eq!(messages(&subscriber), [closed]);
         relay.publish(1, events[3].clone());
         assert!(subscriber.try_recv().is_err());

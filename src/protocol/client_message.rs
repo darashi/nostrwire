@@ -7,6 +7,7 @@ use crate::json::{self, Parser, quote};
 use crate::prelude::*;
 use crate::websocket::Limits;
 use crate::{ParseError, Rejection};
+use alloc::borrow::Cow;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 /// A message from a client to a relay.
@@ -91,9 +92,8 @@ fn neg_err(subscription: SubscriptionId, error: ParseError) -> Rejection {
     }
 }
 
-// The ID of a rejected event, so a relay can answer it with OK: the first
-// "id" member of the event object at the start of `text`, when it is valid
-// hex and the object is the last element of a message that is otherwise JSON.
+// Reply with OK only if there is exactly one ID and the event object
+// is the last element of a message that is otherwise JSON.
 fn rejected_event_id(text: &str) -> Option<[u8; 32]> {
     let mut parser = Parser::new(text);
     let mut id = None;
@@ -103,6 +103,7 @@ fn rejected_event_id(text: &str) -> Option<[u8; 32]> {
                 id = Some(read_hex(p)?);
                 Ok(())
             }
+            "id" => Err(json::DUPLICATE),
             _ => p.skip_value(2),
         })
         .ok()?;
@@ -249,11 +250,20 @@ impl ClientMessage {
     /// assert!(ClientMessage::parse(text).is_ok());
     /// ```
     pub fn parse_with_limits(text: &str, limits: &Limits) -> Result<Self, Rejection> {
+        Self::decode(text, limits, &mut None)
+    }
+
+    // Keep the command even when decoding a later element fails. A relay
+    // needs to distinguish e.g. a rejected COUNT from a rejected REQ.
+    pub(crate) fn decode<'a>(
+        text: &'a str,
+        limits: &Limits,
+        command: &mut Option<Cow<'a, str>>,
+    ) -> Result<Self, Rejection> {
         // The first error is the one returned. Elements that the command
         // takes are read in order, and a value stays UNREAD only when the
         // message lacks its element, and then the shape is wrong.
         const UNREAD: ParseError = ParseError::Shape("element not read");
-        let mut command = Err(ParseError::Shape("empty message"));
         let mut len = 0;
         let (mut event, mut event_text) = (Err(UNREAD), "");
         let mut subscription = Err(UNREAD);
@@ -262,20 +272,22 @@ impl ClientMessage {
         let decoded = json::decode(text, |parser| {
             parser.array(|p| {
                 match (len, command.as_deref()) {
-                    (0, _) => command = Ok(p.string()?),
-                    (1, Ok("EVENT" | "AUTH")) => {
+                    (0, _) => *command = Some(p.string()?),
+                    (1, Some("EVENT" | "AUTH")) => {
                         event_text = p.rest();
                         event = Ok(Event::read(p, 1)?);
                     }
-                    (1, Ok(_)) => subscription = Ok(read_subscription(p)?),
-                    (2.., Ok("REQ" | "COUNT")) => {
+                    (1, Some(_)) => subscription = Ok(read_subscription(p)?),
+                    (2.., Some("REQ" | "COUNT")) => {
                         if filters.len() == limits.max_filters {
                             return Err(ParseError::TooManyFilters);
                         }
                         filters.push(Filter::read(p)?);
                     }
-                    (2, Ok("NEG-OPEN")) => filter = Ok(Filter::read(p)?),
-                    (3, Ok("NEG-OPEN")) | (2, Ok("NEG-MSG")) => message = Ok(read_negentropy(p)?),
+                    (2, Some("NEG-OPEN")) => filter = Ok(Filter::read(p)?),
+                    (3, Some("NEG-OPEN")) | (2, Some("NEG-MSG")) => {
+                        message = Ok(read_negentropy(p)?)
+                    }
                     _ => p.skip_value(1)?,
                 }
                 len += 1;
@@ -285,26 +297,34 @@ impl ClientMessage {
         // A value that is invalid in a message that is otherwise JSON is
         // answered for its event or subscription, when that is known.
         if let Err(error) = decoded {
-            return Err(match (error, command.as_deref(), subscription) {
-                (ParseError::Json(_), ..) => notice(error),
-                (_, Ok("EVENT" | "AUTH"), _) => match rejected_event_id(event_text) {
+            // A repeated member invalidates the event or filter but can leave
+            // the ID unambiguous. Check the rest of the JSON before using it.
+            if matches!(error, ParseError::Json(_)) {
+                let readable = error == json::DUPLICATE
+                    && match command.as_deref() {
+                        Some("EVENT" | "AUTH") => true, // rejected_event_id checks the whole object.
+                        Some("REQ" | "COUNT") => json::decode(text, |p| p.skip_value(0)).is_ok(),
+                        _ => false,
+                    };
+                if !readable {
+                    return Err(notice(error));
+                }
+            }
+            return Err(match (command.as_deref(), subscription) {
+                (Some("EVENT" | "AUTH"), _) => match rejected_event_id(event_text) {
                     Some(id) => rejected(id, error),
                     None => notice(error),
                 },
-                (_, Ok("REQ" | "COUNT"), Ok(subscription)) => Rejection {
+                (Some("REQ" | "COUNT"), Ok(subscription)) => Rejection {
                     error,
-                    reply: RelayMessage::Closed {
-                        subscription,
-                        message: invalid(error),
-                        params: None,
-                    },
+                    reply: RelayMessage::closed(subscription, invalid(error)),
                 },
-                (_, Ok("NEG-OPEN" | "NEG-MSG"), Ok(subscription)) => neg_err(subscription, error),
+                (Some("NEG-OPEN" | "NEG-MSG"), Ok(subscription)) => neg_err(subscription, error),
                 _ => notice(error),
             });
         }
-        let command = command.map_err(notice)?;
-        match (&*command, len - 1) {
+        let command = command.as_deref().ok_or_else(|| shape("empty message"))?;
+        match (command, len - 1) {
             ("EVENT", 1) => Ok(Self::Event(event.map_err(notice)?)),
             ("AUTH", 1) => {
                 let event = event.map_err(notice)?;
@@ -324,7 +344,7 @@ impl ClientMessage {
             ("CLOSE", 1) => subscription.map(Self::Close).map_err(notice),
             ("NEG-OPEN" | "NEG-MSG" | "NEG-CLOSE", args @ 1..) => {
                 let subscription = subscription.map_err(notice)?;
-                match (&*command, args) {
+                match (command, args) {
                     ("NEG-OPEN", 3) => Ok(Self::NegOpen {
                         subscription,
                         filter: filter.map_err(notice)?,

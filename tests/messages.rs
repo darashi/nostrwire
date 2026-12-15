@@ -719,17 +719,33 @@ fn a_repeated_member_is_an_error_only_where_it_is_read() {
     let event = event(0);
     let json = event.to_json();
     let repeated = ParseError::Json("duplicate object key");
-    let rejected = Err(Rejection {
-        error: repeated,
-        reply: RelayMessage::notice("duplicate object key"),
-    });
     // A member that a decoder reads may appear once.
     let twice = json.replacen('{', r#"{"kind":1,"#, 1);
     assert_eq!(Event::from_json(&twice), Err(repeated));
     let message = format!(r#"["EVENT",{twice}]"#);
-    assert_eq!(ClientMessage::parse(&message), rejected);
+    assert_eq!(
+        ClientMessage::parse(&message),
+        Err(Rejection {
+            error: repeated,
+            reply: RelayMessage::ok(event.id, false, "invalid: duplicate object key"),
+        })
+    );
+    let ambiguous = json.replacen('{', &format!(r#"{{"i\u0064":"{}", "#, "f".repeat(64)), 1);
+    assert_eq!(
+        ClientMessage::parse(&format!(r#"["EVENT",{ambiguous}]"#)),
+        Err(Rejection {
+            error: repeated,
+            reply: RelayMessage::notice("duplicate object key"),
+        })
+    );
     let req = r#"["REQ","s",{"kinds":[1],"kinds":[2]}]"#;
-    assert_eq!(ClientMessage::parse(req), rejected);
+    assert_eq!(
+        ClientMessage::parse(req),
+        Err(Rejection {
+            error: repeated,
+            reply: RelayMessage::closed(sid("s"), "invalid: duplicate object key"),
+        })
+    );
     let count = r#"["COUNT","s",{"count":1,"count":2}]"#;
     assert_eq!(RelayMessage::parse(count), Err(repeated));
     // Other members are skipped, however often they appear.
@@ -767,11 +783,10 @@ fn an_invalid_filter_is_closed_and_unreadable_json_is_a_notice() {
             reply: RelayMessage::closed(sid("s"), "invalid: expected an array"),
         })
     );
-    // A repeat or a syntax error makes the message unreadable, so the reply
-    // is a NOTICE.
+    // A repeated key does not hide a syntax error later in the message.
     for (text, reason) in [
         (
-            r#"["REQ","s",{"kinds":[1]},{"limit":1,"limit":2}]"#,
+            r#"["REQ","s",{"kinds":[1]},{"limit":1,"limit":2}"#,
             "duplicate object key",
         ),
         (

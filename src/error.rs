@@ -90,10 +90,9 @@ impl core::error::Error for ParseError {}
 /// carries the error text: an `OK` for an `EVENT` or `AUTH` with one event
 /// whose ID could be read, a `CLOSED` for a `REQ` or `COUNT` and a `NEG-ERR`
 /// for a NIP-77 message whose subscription ID is valid, and a `NOTICE`
-/// otherwise, such as for an `EVENT` or `CLOSE` with an extra element. The
-/// error is the first problem found reading the message from its start, and
-/// a [`ParseError::Json`] always gets a `NOTICE`, since the message cannot be
-/// read.
+/// otherwise, such as for an `EVENT` or `CLOSE` with an extra element. A
+/// repeated member can still get an `OK` or `CLOSED` if the JSON is readable
+/// and the ID is unambiguous. A repeated event ID gets a `NOTICE`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rejection {
     /// What is wrong with the message.

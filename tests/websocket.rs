@@ -78,6 +78,7 @@ fn socket_bytes_to_client_message_and_relay_message_to_socket_bytes() {
             ..
         },
         Received::Invalid {
+            command,
             reply:
                 RelayMessage::Closed {
                     subscription: invalid,
@@ -102,6 +103,7 @@ fn socket_bytes_to_client_message_and_relay_message_to_socket_bytes() {
     assert_eq!(filters[0].limit, Some(0));
     assert_eq!(filters[0].kinds, Some([1].into()));
     assert_eq!(invalid, "bad");
+    assert_eq!(command.as_deref(), Some("REQ"));
     assert_eq!(*error, ParseError::WrongType("an object"));
     assert_eq!(text, r#"["REQ","bad",1]"#);
     assert_eq!(closed, "notes");
@@ -429,6 +431,31 @@ fn frame_lengths_and_server_encoding() {
         }]
     ));
     assert_eq!(Connection::upgraded().1.text(""), [0x81, 0]);
+}
+
+#[test]
+fn rejected_commands_keep_their_identity() {
+    let (mut connection, _) = Connection::upgraded();
+    for (text, expected) in [
+        (r#"["C\u004fUNT","s",{"limit":1,"limit":2}]"#, Some("COUNT")),
+        (r#"["REQ","s",{"limit":1,"lim\u0069t":2}]"#, Some("REQ")),
+        ("[", None),
+    ] {
+        let [Received::Invalid { command, reply, .. }] =
+            &feed(&mut connection, &frame(0x81, text.as_bytes()))[..]
+        else {
+            panic!("expected an invalid message")
+        };
+        assert_eq!(command.as_deref(), expected);
+        if expected.is_some() {
+            assert_eq!(
+                reply,
+                &RelayMessage::closed(sid("s"), "invalid: duplicate object key")
+            );
+        } else {
+            assert!(matches!(reply, RelayMessage::Notice(_)));
+        }
+    }
 }
 
 #[test]
