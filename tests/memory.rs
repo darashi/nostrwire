@@ -1,7 +1,7 @@
 // Every allocation in this binary is counted, so it holds one test.
 
 use nostrwire::websocket::Limits;
-use nostrwire::{ClientMessage, Filter, RelayMessage, client, relay};
+use nostrwire::{AuthEvent, ClientMessage, Filter, RelayMessage, SubscriptionId, client, relay};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
@@ -40,6 +40,12 @@ unsafe impl GlobalAlloc for Counting {
 
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
+
+fn allocations<T>(run: impl FnOnce() -> T) -> usize {
+    let before = ALLOCATIONS.load(Relaxed);
+    std::hint::black_box(run());
+    ALLOCATIONS.load(Relaxed) - before
+}
 
 // Bytes allocated at the peak of `run`, beyond what was allocated before it.
 fn peak<T>(run: impl FnOnce() -> T) -> usize {
@@ -82,12 +88,33 @@ fn numbered(head: &str, unit: impl Fn(usize) -> String, tail: &str) -> String {
 fn message_allocation_limits() {
     // Masking a frame needs only the output buffer, including for a Ping.
     let (_, mut encoder) = client::Connection::upgraded([1; 32]);
-    let before = ALLOCATIONS.load(Relaxed);
-    std::hint::black_box(encoder.text(r#"["CLOSE","x"]"#));
-    assert_eq!(ALLOCATIONS.load(Relaxed) - before, 1);
-    let before = ALLOCATIONS.load(Relaxed);
-    std::hint::black_box(encoder.ping(b"ping").unwrap());
-    assert_eq!(ALLOCATIONS.load(Relaxed) - before, 1);
+    assert_eq!(allocations(|| encoder.text(r#"["CLOSE","x"]"#)), 1);
+    assert_eq!(allocations(|| encoder.ping(b"ping").unwrap()), 1);
+
+    // A note with short tags needs one JSON buffer, even with a long
+    // plain body. Framing adds just the output buffer.
+    let line = include_str!("data/events.jsonl").lines().next().unwrap();
+    let ClientMessage::Event(mut event) = ClientMessage::parse(line).unwrap() else {
+        panic!("expected an event");
+    };
+    let id = SubscriptionId::new("notes").unwrap();
+    let (_, mut relay) = relay::Connection::upgraded();
+    for content in [event.content.clone(), "日本語".repeat(1000)] {
+        event.content = content;
+        let stored = event.to_json();
+        let publish = ClientMessage::Event(event.clone());
+        let reply = RelayMessage::event(id.clone(), event.clone());
+        assert_eq!(allocations(|| event.to_json()), 1);
+        assert_eq!(allocations(|| ClientMessage::event_json(&stored)), 1);
+        assert_eq!(allocations(|| RelayMessage::event_json(&id, &stored)), 1);
+        assert_eq!(allocations(|| encoder.frame(&publish)), 2);
+        assert_eq!(allocations(|| relay.frame(&reply)), 2);
+    }
+    let ok = RelayMessage::ok(event.id, true, "");
+    assert_eq!(allocations(|| relay.frame(&ok)), 2);
+    event.kind = AuthEvent::KIND;
+    let auth = ClientMessage::Auth(AuthEvent::try_from(event).unwrap());
+    assert_eq!(allocations(|| encoder.frame(&auth)), 2);
 
     decoding_allocates_a_small_multiple_of_the_message();
 }

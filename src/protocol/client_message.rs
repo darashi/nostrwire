@@ -1,6 +1,6 @@
 use super::{
-    AuthEvent, Event, Filter, Filters, NegentropyMessage, RelayMessage, SubscriptionId, read_hex,
-    read_negentropy, read_subscription,
+    AuthEvent, Event, Filter, Filters, NegentropyMessage, RelayMessage, SubscriptionId,
+    event_prefix, read_hex, read_negentropy, read_subscription,
 };
 use crate::crypto::write_hex;
 use crate::json::{self, Parser, quote};
@@ -128,7 +128,10 @@ impl ClientMessage {
     /// assert_eq!(json, r#"["EVENT",{"id":"..."}]"#);
     /// ```
     pub fn event_json(event_json: &str) -> String {
-        format!("[\"EVENT\",{event_json}]")
+        let mut out = event_prefix(None, event_json.len());
+        out.push_str(event_json);
+        out.push(']');
+        out
     }
 
     /// A `REQ` that opens or replaces a subscription.
@@ -167,10 +170,11 @@ impl ClientMessage {
         };
         match self {
             Self::Event(event) => {
-                out.push_str("[\"EVENT\",");
+                out = event_prefix(None, event.json_capacity());
                 event.write_json(&mut out);
             }
             Self::Auth(event) => {
+                out.reserve(9 + event.json_capacity());
                 out.push_str("[\"AUTH\",");
                 event.write_json(&mut out);
             }

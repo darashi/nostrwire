@@ -326,6 +326,7 @@ impl Inflater {
     }
 }
 
+#[derive(Default)]
 struct BitWriter {
     out: Vec<u8>,
     buffer: u64,
@@ -1062,6 +1063,16 @@ fn stored_bits(len: usize, offset: u32) -> u64 {
     blocks * (3 + 32) + first_padding + (blocks - 1) * 5 + 8 * len as u64
 }
 
+fn write_fixed(writer: &mut BitWriter, tokens: &[Token]) {
+    writer.put(0b010, 3);
+    write_tokens(
+        writer,
+        tokens,
+        (&FIXED_LITERAL_LENGTHS, &FIXED_LITERAL_CODES),
+        (&FIXED_DISTANCE_LENGTHS, &FIXED_DISTANCE_CODES),
+    );
+}
+
 /// Write one non-final block of `tokens`, which encode `bytes` and whose
 /// symbols `counts` counts, choosing the smallest block type unless `force`
 /// names one. Return its size in bits.
@@ -1072,6 +1083,19 @@ fn write_block(
     bytes: &[u8],
     force: Option<BlockType>,
 ) -> u64 {
+    // A dynamic code saves at most 11 bits per match (8 + 5 down to
+    // 1 + 1), 8 per literal and 6 for the end, at most 61 for five tokens.
+    // With at most six literal/length symbols, a complete tree has a code
+    // of length 1 or 2. That requires at least 16 entries in CODE_LENGTH_ORDER,
+    // so the dynamic header alone costs at least 14 + 16 * 3 = 62 bits.
+    // A fixed literal or three-byte match costs at most one bit over
+    // the raw bytes (9 or 7 + 5 + 13 bits). Longer matches fit in 31 bits.
+    // Even with the 7-bit end this is less than the 32 stored length bits.
+    if tokens.len() <= 5 && force.is_none() {
+        let before = writer.bits();
+        write_fixed(writer, tokens);
+        return writer.bits() - before;
+    }
     let dynamic = Dynamic::new(counts);
     let stored_bits = stored_bits(bytes.len(), writer.count);
     let fixed_bits = 3 + counts.bits(&FIXED_LITERAL_LENGTHS, &FIXED_DISTANCE_LENGTHS);
@@ -1103,15 +1127,7 @@ fn write_block(
                 writer.out.extend_from_slice(chunk);
             }
         }
-        BlockType::Fixed => {
-            writer.put(0b010, 3);
-            write_tokens(
-                writer,
-                tokens,
-                (&FIXED_LITERAL_LENGTHS, &FIXED_LITERAL_CODES),
-                (&FIXED_DISTANCE_LENGTHS, &FIXED_DISTANCE_CODES),
-            );
-        }
+        BlockType::Fixed => write_fixed(writer, tokens),
         BlockType::Dynamic => {
             writer.put(0b100, 3);
             dynamic.write_header(writer);
@@ -1140,8 +1156,7 @@ fn encode(tokens: &Tokens, data: &[u8], force: Option<BlockType>) -> Vec<u8> {
     const BLOCK_TOKENS: usize = 1 << 14;
     let mut writer = BitWriter {
         out: Vec::with_capacity(data.len() + 8),
-        buffer: 0,
-        count: 0,
+        ..BitWriter::default()
     };
     if tokens.list.len() <= BLOCK_TOKENS {
         let bits = write_block(&mut writer, &tokens.list, &tokens.counts, data, force);
@@ -1449,6 +1464,32 @@ mod tests {
     }
 
     #[test]
+    fn small_blocks_are_shortest_with_fixed_codes() {
+        // Nine-bit literals and full-length matches into previous messages.
+        let mut context = Context::new(15, Effort::Thorough);
+        context.tokens(&[b'x'; 3]);
+        for n in 0..=5 {
+            let literals = &b"\xf0\xf1\xf2\xf3\xf4"[..n];
+            let repeated = vec![b'x'; 258 * n];
+            for (data, block) in [
+                (literals, tokens(literals, WINDOW, Params::THOROUGH)),
+                (repeated.as_slice(), context.tokens(&repeated)),
+            ] {
+                assert_eq!(block.list.len(), n);
+                let bits = |force| {
+                    let mut writer = BitWriter::default();
+                    write_block(&mut writer, &block.list, &block.counts, data, force);
+                    writer.bits()
+                };
+                let fixed = bits(Some(BlockType::Fixed));
+                assert_eq!(bits(None), fixed);
+                assert!(fixed < bits(Some(BlockType::Stored)));
+                assert!(fixed < bits(Some(BlockType::Dynamic)));
+            }
+        }
+    }
+
+    #[test]
     fn dynamic_codes_shrink_hex_heavy_events() {
         for event in events() {
             let best = compress(event.as_bytes(), 15, Effort::Thorough);
@@ -1607,11 +1648,7 @@ mod tests {
 
     // Round-trip `data` as literals in one dynamic block.
     fn check_literal_block(data: &[u8]) {
-        let mut writer = BitWriter {
-            out: Vec::new(),
-            buffer: 0,
-            count: 0,
-        };
+        let mut writer = BitWriter::default();
         let tokens = literal_tokens(data);
         let counts = Counts::new(&tokens);
         let force = Some(BlockType::Dynamic);

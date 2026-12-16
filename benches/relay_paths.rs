@@ -279,6 +279,16 @@ fn deflate_paths(event: &Event) {
     let reply = RelayMessage::event(sid("notes"), event.clone());
     measure("deflate/frame/event", || encoder.frame(black_box(&reply)));
 
+    // Short replies with changing subscription IDs often compress to just
+    // a few tokens once the connection has a history.
+    let replies: Vec<_> = (0..256)
+        .map(|i| RelayMessage::eose(sid(&format!("notes-{i:03}"))))
+        .collect();
+    let mut replies = replies.iter().cycle();
+    measure("deflate/frame/eose", || {
+        encoder.frame(black_box(replies.next().unwrap()))
+    });
+
     // The relay decodes a stream of compressed copies of one event, one
     // frame per operation, through the client's window.
     let event = ClientMessage::Event(event.clone());

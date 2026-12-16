@@ -135,6 +135,18 @@ fn read_subscription(parser: &mut Parser<'_>) -> json::Result<SubscriptionId> {
     SubscriptionId::new(parser.string()?)
 }
 
+// Start a client or relay EVENT with space for the event and closing bracket.
+fn event_prefix(subscription: Option<&SubscriptionId>, event_len: usize) -> String {
+    let extra = subscription.map_or(0, |id| id.len() + 3);
+    let mut out = String::with_capacity(10 + extra + event_len);
+    out.push_str("[\"EVENT\",");
+    if let Some(id) = subscription {
+        quote(&mut out, id);
+        out.push(',');
+    }
+    out
+}
+
 fn read_negentropy(parser: &mut Parser<'_>) -> json::Result<NegentropyMessage> {
     let bytes = unhex_bytes(&parser.string()?).ok_or(ParseError::InvalidNegentropyHex)?;
     NegentropyMessage::try_from(bytes)

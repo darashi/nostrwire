@@ -1,5 +1,5 @@
 use super::{
-    Event, NegentropyMessage, SubscriptionId, read_hex, read_negentropy, read_string,
+    Event, NegentropyMessage, SubscriptionId, event_prefix, read_hex, read_negentropy, read_string,
     read_subscription, write_strings,
 };
 use crate::ParseError;
@@ -111,10 +111,7 @@ impl RelayMessage {
     /// assert_eq!(json, r#"["EVENT","a\"b",{"id":"..."}]"#);
     /// ```
     pub fn event_json(subscription: &SubscriptionId, event_json: &str) -> String {
-        let mut out = String::with_capacity(event_json.len() + subscription.len() + 13);
-        out.push_str("[\"EVENT\",");
-        quote(&mut out, subscription);
-        out.push(',');
+        let mut out = event_prefix(Some(subscription), event_json.len());
         out.push_str(event_json);
         out.push(']');
         out
@@ -300,9 +297,7 @@ impl RelayMessage {
                 subscription,
                 event,
             } => {
-                out.push_str("[\"EVENT\",");
-                quote(&mut out, subscription);
-                out.push(',');
+                out = event_prefix(Some(subscription), event.json_capacity());
                 event.write_json(&mut out);
             }
             Self::Auth(challenge) => {
@@ -332,6 +327,8 @@ impl RelayMessage {
                 message,
                 params,
             } => {
+                let extra = params.as_ref().map_or(0, |s| s.len() + 3);
+                out.reserve(r#"["OK","",false,""]"#.len() + 2 * id.len() + message.len() + extra);
                 write!(out, "[\"OK\",\"{}\",{accepted},", Hex(id)).unwrap();
                 write_reason(&mut out, message, params.as_deref());
             }

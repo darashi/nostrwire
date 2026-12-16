@@ -543,7 +543,7 @@ impl Event {
 
     /// Encode the event as a NIP-01 JSON object.
     pub fn to_json(&self) -> String {
-        let mut out = String::with_capacity(r#"{"id":""#.len() + 2 * self.id.len());
+        let mut out = String::with_capacity(self.json_capacity());
         self.write_json(&mut out);
         out
     }
@@ -601,6 +601,12 @@ impl Event {
             content: member(content, "content")?,
             sig: member(sig, "sig")?,
         })
+    }
+
+    // The object with empty tags and content takes 333 to 356 bytes.
+    // Leave room for a few short tags or escapes without scanning either.
+    pub(super) fn json_capacity(&self) -> usize {
+        384 + self.content.len()
     }
 
     pub(crate) fn write_json(&self, out: &mut String) {
