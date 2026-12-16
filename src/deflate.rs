@@ -88,9 +88,14 @@ impl Bits<'_> {
     }
 }
 
+// Six bits cover the common codes for hex digits with 128 bytes per table.
+const LOOKUP_BITS: usize = 6;
+
 struct Huffman {
     count: [u16; 16],
     symbol: Vec<u16>,
+    // Symbol in the high bits, length in the low four. Zero means no match.
+    short: [u16; 1 << LOOKUP_BITS],
 }
 
 impl Huffman {
@@ -119,10 +124,57 @@ impl Huffman {
                 offsets[usize::from(len)] += 1;
             }
         }
-        (Self { count, symbol }, left)
+        // The symbols are now in canonical code order. Reverse each short
+        // code for the low bits of the input and fill every possible suffix.
+        let mut short = [0; 1 << LOOKUP_BITS];
+        if left >= 0 {
+            let mut code = 0usize;
+            let mut index = 0;
+            for (len, &n) in count[..=LOOKUP_BITS].iter().enumerate().skip(1) {
+                code <<= 1;
+                for _ in 0..n {
+                    let prefix = code.reverse_bits() >> (usize::BITS as usize - len);
+                    let entry = (symbol[index] << 4) | len as u16;
+                    for i in (prefix..short.len()).step_by(1 << len) {
+                        short[i] = entry;
+                    }
+                    code += 1;
+                    index += 1;
+                }
+            }
+        }
+        (
+            Self {
+                count,
+                symbol,
+                short,
+            },
+            left,
+        )
     }
 
+    #[inline]
     fn decode(&self, bits: &mut Bits) -> Result<u16> {
+        // Peek one byte without advancing past a code that fits entirely
+        // in the buffer. As in Bits::take, keep at most seven unused bits.
+        if let Some(&byte) = bits.data.get(bits.position) {
+            let peek = bits.buffer | (u32::from(byte) << bits.count);
+            let entry = self.short[peek as usize & (self.short.len() - 1)];
+            if entry != 0 {
+                let len = u32::from(entry & 15);
+                let advance = u32::from(len > bits.count);
+                bits.position += advance as usize;
+                bits.count = bits.count + 8 * advance - len;
+                bits.buffer = (peek >> len) & ((1 << bits.count) - 1);
+                return Ok(entry >> 4);
+            }
+        }
+        self.decode_bitwise(bits)
+    }
+
+    // Longer codes, unused prefixes and the end of the input, where
+    // Bits::byte supplies the omitted tail.
+    fn decode_bitwise(&self, bits: &mut Bits) -> Result<u16> {
         let (mut code, mut first, mut index) = (0i32, 0i32, 0i32);
         for &count in &self.count[1..] {
             code |= bits.take(1)? as i32;
@@ -1263,6 +1315,42 @@ mod tests {
     fn compress_with(data: &[u8], window_bits: u8, force: Option<BlockType>) -> Vec<u8> {
         let tokens = tokens(data, 1 << window_bits, Params::THOROUGH);
         encode(&tokens, data, force)
+    }
+
+    #[test]
+    fn huffman_lookup_matches_bitwise_decoding() {
+        // A complete code with all lengths from 1 to 15 and symbols above
+        // 255, and an incomplete code with an unused one-bit prefix.
+        let mut lengths = [0; 272];
+        lengths[256..].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 15]);
+        let (mixed, left) = Huffman::new(&lengths);
+        assert_eq!(left, 0);
+        let (single, _) = Huffman::new(&[1]);
+        let (literals, distances) = fixed();
+        for tree in [mixed, single, literals, distances] {
+            // Repeating the byte gives every prefix at every bit offset.
+            // With just one byte, decoding can continue into the omitted tail.
+            for byte in 0..=255 {
+                let data = [byte, byte, 0xa5];
+                for data in [&data[..], &data[..1]] {
+                    for offset in 0..8 {
+                        let mut fast = Bits {
+                            data,
+                            position: 0,
+                            buffer: 0,
+                            count: 0,
+                        };
+                        fast.take(offset).unwrap();
+                        let mut slow = Bits { ..fast };
+                        assert_eq!(tree.decode(&mut fast), tree.decode_bitwise(&mut slow));
+                        assert_eq!(
+                            (fast.position, fast.buffer, fast.count),
+                            (slow.position, slow.buffer, slow.count)
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

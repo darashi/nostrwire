@@ -134,9 +134,9 @@ fn main() {
         .lines()
         .map(|line| Event::from_json(line).unwrap())
         .collect();
-    let mut signed = signed.iter().cycle();
+    let mut signatures = signed.iter().cycle();
     measure("event/verify/signed", || {
-        assert_eq!(black_box(signed.next().unwrap()).verify(), Ok(()));
+        assert_eq!(black_box(signatures.next().unwrap()).verify(), Ok(()));
     });
     event_paths("short", events[0].clone());
     let mut long = events[0].clone();
@@ -182,6 +182,7 @@ fn main() {
     receive_frame_only(65537, 65537 + 14);
     receive_frame_only(65537, 1024);
     deflate_paths(&events[0]);
+    receive_deflate_stream(&signed);
     deflate_streams(&events);
 }
 
@@ -253,6 +254,29 @@ fn deflate_streams(events: &[Event]) {
     }
 }
 
+// Different keys and signatures exercise Huffman decoding even with context
+// takeover. Start with an empty window so each replay is self-contained.
+fn receive_deflate_stream(events: &[Event]) {
+    let compression = Compression::default();
+    let (mut connection, _, agreed) =
+        Connection::upgraded_with_extensions(client::Connection::DEFLATE_OFFER, compression);
+    let (_, mut encoder) =
+        client::Connection::upgraded_with_extensions([7; 32], compression, &agreed.unwrap())
+            .unwrap();
+    let mut frames = Vec::new();
+    for event in events {
+        let message = ClientMessage::Event(event.clone());
+        let frame = encoder.frame(&message);
+        assert_ne!(frame[0] & 0x40, 0);
+        assert!(matches!(
+            connection.receive(&mut frame.as_slice()),
+            Some(Received::Message { message: decoded, .. }) if decoded == message
+        ));
+        frames.push(frame);
+    }
+    receive_compressed("relay/receive/deflate-stream", &mut connection, &frames);
+}
+
 fn deflate_paths(event: &Event) {
     let compression = Compression::new(15);
     let mut client = client::Connection::new("ws://x/", [7; 32])
@@ -306,8 +330,12 @@ fn deflate_paths(event: &Event) {
         "{received:?}"
     );
     let frames: Vec<Vec<u8>> = (0..1024).map(|_| client_encoder.frame(&event)).collect();
+    receive_compressed("relay/receive/deflate-event", &mut connection, &frames);
+}
+
+fn receive_compressed(name: &str, connection: &mut Connection, frames: &[Vec<u8>]) {
     let mut frames = frames.iter().cycle();
-    measure("relay/receive/deflate-event", || {
+    measure(name, || {
         connection
             .receive(&mut black_box(frames.next().unwrap().as_slice()))
             .unwrap()
