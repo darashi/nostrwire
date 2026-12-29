@@ -1,5 +1,5 @@
 // BIP-340 verification. All inputs to the group arithmetic are public.
-use super::{modinv, sha256};
+use super::{Sha256, modinv};
 use core::cmp::Ordering;
 use core::ops::{Add, Mul, Sub};
 
@@ -516,9 +516,11 @@ pub(crate) fn verify(key: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> bool {
         return false;
     };
 
-    let tag = sha256(b"BIP0340/challenge");
-    let challenge = [tag.as_slice(), &tag, &sig[..32], key, msg].concat();
-    let e = words(&sha256(&challenge));
+    let mut challenge = Sha256::bip340_challenge();
+    challenge.update(&sig[..32]);
+    challenge.update(key);
+    challenge.update(msg);
+    let e = words(&challenge.finish());
     // R must have an even y and the x coordinate r, which needs it affine
     // but not r lifted to a point.
     let sum = combination(s, e, public_key);

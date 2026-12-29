@@ -91,13 +91,14 @@ fn message_allocation_limits() {
     assert_eq!(allocations(|| encoder.text(r#"["CLOSE","x"]"#)), 1);
     assert_eq!(allocations(|| encoder.ping(b"ping").unwrap()), 1);
 
-    // Computing the ID needs no allocation. A note with short tags needs
+    // Verifying a signed event needs no allocation. A note with short tags needs
     // one JSON buffer, even with a long plain body. Framing adds just the
     // output buffer.
     let line = include_str!("data/events.jsonl").lines().next().unwrap();
     let ClientMessage::Event(mut event) = ClientMessage::parse(line).unwrap() else {
         panic!("expected an event");
     };
+    assert_eq!(allocations(|| event.verify().unwrap()), 0);
     let id = SubscriptionId::new("notes").unwrap();
     let (_, mut relay) = relay::Connection::upgraded();
     for content in [event.content.clone(), "日本語".repeat(1000)] {

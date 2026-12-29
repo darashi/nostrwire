@@ -54,7 +54,19 @@ impl Sha256 {
         }
     }
 
-    fn update(&mut self, mut data: &[u8]) {
+    // State after the first block, tag || tag, where tag = SHA256("BIP0340/challenge").
+    pub(super) fn bip340_challenge() -> Self {
+        Self {
+            state: [
+                0x9cecba11, 0x23925381, 0x11679112, 0xd1627e0f, 0x97c87550, 0x003cc765, 0x90f61164,
+                0x33e9b66a,
+            ],
+            block: [0; 64],
+            bytes: 64,
+        }
+    }
+
+    pub(super) fn update(&mut self, mut data: &[u8]) {
         let used = self.bytes as usize % 64;
         self.bytes = self.bytes.wrapping_add(data.len() as u64);
         if used != 0 {
@@ -204,6 +216,17 @@ mod tests {
     use super::*;
     use crate::crypto::Hex;
     use crate::prelude::*;
+
+    #[test]
+    fn bip340_challenge_state_matches_the_tagged_prefix() {
+        let tag = sha256(b"BIP0340/challenge");
+        let mut hash = Sha256::new();
+        hash.update(&tag);
+        hash.update(&tag);
+        let prefix = Sha256::bip340_challenge();
+        assert_eq!(prefix.state, hash.state);
+        assert_eq!(prefix.bytes, hash.bytes);
+    }
 
     #[test]
     fn sha256_accepts_every_split_around_block_and_padding_boundaries() {
