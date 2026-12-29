@@ -11,12 +11,12 @@ pub(crate) use schnorr::verify;
 
 pub(crate) struct Hex<'a, const N: usize>(pub(crate) &'a [u8; N]);
 
+// Computing the digits lets the compiler vectorize Hex's array map.
 fn hex_pair(byte: u8) -> [u8; 2] {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    [
-        DIGITS[usize::from(byte >> 4)],
-        DIGITS[usize::from(byte & 15)],
-    ]
+    fn digit(n: u8) -> u8 {
+        n + if n < 10 { b'0' } else { b'a' - 10 }
+    }
+    [digit(byte >> 4), digit(byte & 15)]
 }
 
 impl<const N: usize> core::fmt::Display for Hex<'_, N> {
@@ -133,6 +133,13 @@ pub(crate) fn unhex_bytes(text: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hex_encodes_every_byte_in_lowercase() {
+        let bytes: Vec<_> = (0..=u8::MAX).collect();
+        let expected: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(crate::hex::encode(&bytes), expected);
+    }
 
     // Every pair of ASCII bytes and a non-ASCII character, at the start, in
     // the middle and at the end of a 32-byte value.
