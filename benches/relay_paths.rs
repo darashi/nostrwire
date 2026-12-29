@@ -1,6 +1,6 @@
 use nostrwire::relay::{Connection, Received};
 use nostrwire::websocket::{Compression, Effort};
-use nostrwire::{ClientMessage, Event, RelayMessage, SubscriptionId, Tag, client};
+use nostrwire::{ClientMessage, Event, Filter, RelayMessage, SubscriptionId, Tag, client};
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
@@ -182,7 +182,22 @@ fn main() {
     receive_frame_only(65537, 65537 + 14);
     receive_frame_only(65537, 1024);
     deflate_paths(&events[0]);
-    receive_deflate_stream(&signed);
+    // Vary the keys and signatures to exercise Huffman decoding.
+    receive_deflate(
+        "relay/receive/deflate-stream",
+        signed.into_iter().map(ClientMessage::Event),
+    );
+    // Overlapping matches at distance one and at a longer distance.
+    for unit in ["x", "nostr "] {
+        let filter = Filter {
+            search: Some(unit.repeat(65536 / unit.len())),
+            ..Filter::default()
+        };
+        receive_deflate(
+            &format!("relay/receive/deflate-repeat-{}", unit.len()),
+            [ClientMessage::req(sid("s"), filter)],
+        );
+    }
     deflate_streams(&events);
 }
 
@@ -254,9 +269,8 @@ fn deflate_streams(events: &[Event]) {
     }
 }
 
-// Different keys and signatures exercise Huffman decoding even with context
-// takeover. Start with an empty window so each replay is self-contained.
-fn receive_deflate_stream(events: &[Event]) {
+// Start with an empty window so each replay is self-contained.
+fn receive_deflate(name: &str, messages: impl IntoIterator<Item = ClientMessage>) {
     let compression = Compression::default();
     let (mut connection, _, agreed) =
         Connection::upgraded_with_extensions(client::Connection::DEFLATE_OFFER, compression);
@@ -264,8 +278,7 @@ fn receive_deflate_stream(events: &[Event]) {
         client::Connection::upgraded_with_extensions([7; 32], compression, &agreed.unwrap())
             .unwrap();
     let mut frames = Vec::new();
-    for event in events {
-        let message = ClientMessage::Event(event.clone());
+    for message in messages {
         let frame = encoder.frame(&message);
         assert_ne!(frame[0] & 0x40, 0);
         assert!(matches!(
@@ -274,7 +287,7 @@ fn receive_deflate_stream(events: &[Event]) {
         ));
         frames.push(frame);
     }
-    receive_compressed("relay/receive/deflate-stream", &mut connection, &frames);
+    receive_compressed(name, &mut connection, &frames);
 }
 
 fn deflate_paths(event: &Event) {

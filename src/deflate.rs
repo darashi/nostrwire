@@ -257,6 +257,30 @@ fn dynamic(bits: &mut Bits) -> Result<(Huffman, Huffman)> {
     ))
 }
 
+fn copy_match(out: &mut Vec<u8>, distance: usize, len: usize, limit: usize) -> Result<()> {
+    let start = out
+        .len()
+        .checked_sub(distance)
+        .ok_or(InflateError::Invalid)?;
+    let end = out.len() + len;
+    if end > limit {
+        return Err(InflateError::TooLarge);
+    }
+    if len <= distance {
+        out.extend_from_within(start..start + len);
+    } else if distance == 1 {
+        out.resize(end, out[start]);
+    } else {
+        // Each copy doubles the available run, up to the end of the match.
+        out.reserve(len);
+        while out.len() < end {
+            let count = (out.len() - start).min(end - out.len());
+            out.extend_from_within(start..start + count);
+        }
+    }
+    Ok(())
+}
+
 fn codes(
     bits: &mut Bits,
     out: &mut Vec<u8>,
@@ -277,21 +301,7 @@ fn codes(
                 let base = *DISTANCE_BASE.get(index).ok_or(InflateError::Invalid)?;
                 let distance =
                     usize::from(base) + bits.take(u32::from(DISTANCE_EXTRA[index]))? as usize;
-                let start = out
-                    .len()
-                    .checked_sub(distance)
-                    .ok_or(InflateError::Invalid)?;
-                if out.len() + len > limit {
-                    return Err(InflateError::TooLarge);
-                }
-                if len <= distance {
-                    out.extend_from_within(start..start + len);
-                } else {
-                    // An overlapping match reads bytes it has just appended.
-                    for i in start..start + len {
-                        out.push(out[i]);
-                    }
-                }
+                copy_match(out, distance, len, limit)?;
             }
         }
         if out.len() > limit {
@@ -1385,6 +1395,21 @@ mod tests {
             b"Hello"
         );
         assert_eq!(fresh.inflate(&[0x02, 0x00], 100).unwrap(), b"");
+    }
+
+    #[test]
+    fn overlapping_matches_repeat_the_last_distance_bytes() {
+        let history = noise(260);
+        let mut out = history.clone();
+        for len in 3..=258 {
+            for distance in 1..=len + 1 {
+                out.truncate(history.len());
+                copy_match(&mut out, distance, len, history.len() + len).unwrap();
+                let pattern = &history[history.len() - distance..];
+                let expected = pattern.iter().cycle().take(len);
+                assert!(out[history.len()..].iter().eq(expected), "{len} {distance}");
+            }
+        }
     }
 
     #[test]
