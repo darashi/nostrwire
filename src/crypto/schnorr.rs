@@ -26,6 +26,18 @@ fn cmp(a: Words, b: Words) -> Ordering {
     a.iter().rev().cmp(b.iter().rev())
 }
 
+#[inline(always)]
+fn add_words<const N: usize>(a: [u64; N], b: [u64; N]) -> ([u64; N], u64) {
+    let mut out = [0; N];
+    let mut carry = 0u128;
+    for (i, word) in out.iter_mut().enumerate() {
+        carry += u128::from(a[i]) + u128::from(b[i]);
+        *word = carry as u64;
+        carry >>= 64;
+    }
+    (out, carry as u64)
+}
+
 fn subtract(a: Words, b: Words) -> (Words, bool) {
     let mut out = [0; 4];
     let mut borrow = false;
@@ -88,6 +100,18 @@ impl Field {
         self
     }
 
+    // Add p for odd inputs before shifting the 257-bit sum right.
+    fn half(self) -> Self {
+        let mask = (self.0[0] & 1).wrapping_neg();
+        let ([a, b, c, d], carry) = add_words(self.0, P.map(|word| word & mask));
+        Self([
+            (a >> 1) | (b << 63),
+            (b >> 1) | (c << 63),
+            (c >> 1) | (d << 63),
+            (d >> 1) | (carry << 63),
+        ])
+    }
+
     fn twice(self) -> Self {
         self + self
     }
@@ -121,13 +145,7 @@ impl Field {
 impl Add for Field {
     type Output = Self;
     fn add(self, rhs: Self) -> Self {
-        let mut sum = [0; 4];
-        let mut carry = 0u128;
-        for (i, word) in sum.iter_mut().enumerate() {
-            carry += u128::from(self.0[i]) + u128::from(rhs.0[i]);
-            *word = carry as u64;
-            carry >>= 64;
-        }
+        let (sum, carry) = add_words(self.0, rhs.0);
         // The sum is below 2p. Adding FOLD modulo 2^256 subtracts p, which
         // is due when the sum carried or the addition carries.
         let mut reduced = [0; 4];
@@ -137,7 +155,7 @@ impl Add for Field {
             *word = fold_carry as u64;
             fold_carry >>= 64;
         }
-        let mask = 0u64.wrapping_sub((carry | fold_carry) as u64);
+        let mask = 0u64.wrapping_sub(carry | fold_carry as u64);
         Self(core::array::from_fn(|i| reduced[i] & mask | sum[i] & !mask))
     }
 }
@@ -282,14 +300,16 @@ impl Point {
     fn double(self) -> Self {
         let xx = self.x.square();
         let yy = self.y.square();
-        let s = (self.x * yy).twice().twice();
-        let m = xx.twice() + xx;
+        // Use 3X²/2 and YZ for the tangent in place of 3X² and 2YZ.
+        // This scales the result's X, Y and Z by 1/4, 1/8 and 1/2.
+        let s = self.x * yy;
+        let m = xx + xx.half();
         let x = m.square() - s.twice();
-        let y = m * (s - x) - yy.square().twice().twice().twice();
+        let y = m * (s - x) - yy.square();
         Self {
             x,
             y,
-            z: (self.y * self.z).twice(),
+            z: self.y * self.z,
         }
     }
 
@@ -388,15 +408,9 @@ const G2: Words = [
     0xe4437ed6010e8828,
 ];
 
+#[inline(always)]
 fn wide_add(a: Wide, b: Wide) -> Wide {
-    let mut out = [0; 8];
-    let mut carry = 0u128;
-    for (i, word) in out.iter_mut().enumerate() {
-        carry += u128::from(a[i]) + u128::from(b[i]);
-        *word = carry as u64;
-        carry >>= 64;
-    }
-    out
+    add_words(a, b).0
 }
 
 fn wide_negate(a: Wide) -> Wide {
@@ -871,6 +885,15 @@ mod tests {
             }
         }
         samples
+    }
+
+    #[test]
+    fn field_halves_are_reduced_and_double_back() {
+        for a in field_samples() {
+            let half = a.half();
+            assert!(cmp(half.0, P).is_lt());
+            assert!(half.twice() == a, "{:x?}", a.0);
+        }
     }
 
     #[test]
