@@ -90,7 +90,15 @@ impl Field {
 
     #[inline(always)]
     fn square(self) -> Self {
-        self * self
+        // Each of the six products above the diagonal occurs twice.
+        let cross = product_terms::<true>(self.0, self.0);
+        let mut diagonal = [0; 8];
+        for (i, x) in self.0.into_iter().enumerate() {
+            let square = u128::from(x) * u128::from(x);
+            diagonal[2 * i] = square as u64;
+            diagonal[2 * i + 1] = (square >> 64) as u64;
+        }
+        Self::reduce_wide(wide_add(wide_add(cross, cross), diagonal))
     }
 
     fn squares(mut self, count: usize) -> Self {
@@ -182,11 +190,17 @@ impl Mul for Field {
 
 #[inline(always)]
 fn product(a: Words, b: Words) -> Wide {
+    product_terms::<false>(a, b)
+}
+
+#[inline(always)]
+fn product_terms<const ABOVE_DIAGONAL: bool>(a: Words, b: Words) -> Wide {
     let mut product = [0u64; 8];
     for (i, a) in a.into_iter().enumerate() {
         let mut carry = 0u128;
-        for (j, b) in b.into_iter().enumerate() {
-            carry += u128::from(a) * u128::from(b) + u128::from(product[i + j]);
+        let start = if ABOVE_DIAGONAL { i + 1 } else { 0 };
+        for j in start..4 {
+            carry += u128::from(a) * u128::from(b[j]) + u128::from(product[i + j]);
             product[i + j] = carry as u64;
             carry >>= 64;
         }
@@ -893,6 +907,13 @@ mod tests {
             let half = a.half();
             assert!(cmp(half.0, P).is_lt());
             assert!(half.twice() == a, "{:x?}", a.0);
+        }
+    }
+
+    #[test]
+    fn field_squares_match_multiplication() {
+        for a in field_samples() {
+            assert!(a.square() == a * a, "{:x?}", a.0);
         }
     }
 
