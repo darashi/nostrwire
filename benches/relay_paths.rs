@@ -1,6 +1,8 @@
 use nostrwire::relay::{Connection, Received};
 use nostrwire::websocket::{Compression, Effort};
-use nostrwire::{ClientMessage, Event, Filter, RelayMessage, SubscriptionId, Tag, client};
+use nostrwire::{
+    ClientMessage, Event, Filter, RelayMessage, SubscriptionId, Tag, client, verify_signature,
+};
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
@@ -135,6 +137,10 @@ fn main() {
         .map(|line| Event::from_json(line).unwrap())
         .collect();
     let mut signatures = signed.iter().cycle();
+    measure("signature/verify", || {
+        let event = black_box(signatures.next().unwrap());
+        assert!(verify_signature(&event.pubkey, &event.id, &event.sig));
+    });
     measure("event/verify/signed", || {
         assert_eq!(black_box(signatures.next().unwrap()).verify(), Ok(()));
     });
