@@ -164,16 +164,19 @@ fn read_hex<const N: usize>(parser: &mut Parser<'_>) -> json::Result<[u8; N]> {
 }
 
 // Write the strings as a JSON array and say whether there were any.
-fn write_strings(out: &mut String, strings: impl IntoIterator<Item = impl AsRef<str>>) -> bool {
-    out.push('[');
+fn write_strings(
+    out: &mut impl core::fmt::Write,
+    strings: impl IntoIterator<Item = impl AsRef<str>>,
+) -> bool {
+    out.write_char('[').unwrap();
     let mut any = false;
     for item in strings {
         if any {
-            out.push(',');
+            out.write_char(',').unwrap();
         }
         quote(out, item.as_ref());
         any = true;
     }
-    out.push(']');
+    out.write_char(']').unwrap();
     any
 }

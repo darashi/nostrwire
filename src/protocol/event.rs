@@ -1,6 +1,6 @@
 use super::{read_hex, read_string, write_strings};
 use crate::ParseError;
-use crate::crypto::{Hex, sha256, verify};
+use crate::crypto::{Hex, Sha256, verify};
 use crate::json::{self, Parser, Seen, quote};
 use crate::prelude::*;
 use alloc::borrow::Cow;
@@ -437,6 +437,9 @@ impl<'a> IntoIterator for &'a Tag {
 /// [`Tag`] cannot hold, so an event that verifies this way can always be
 /// built as an [`Event`].
 ///
+/// The canonical JSON is written directly into SHA-256 as the tags and
+/// content are read, so computing the ID needs no allocation for the JSON.
+///
 /// ```
 /// use nostrwire::{event_id, verify_signature};
 ///
@@ -464,14 +467,15 @@ where
     Tags::Item: IntoIterator,
     <Tags::Item as IntoIterator>::Item: AsRef<str>,
 {
-    let mut out = format!("[0,\"{}\",{created_at},{kind},", Hex(pubkey));
+    let mut out = Sha256::new();
+    write!(out, "[0,\"{}\",{created_at},{kind},", Hex(pubkey)).unwrap();
     if !write_tags(&mut out, tags) {
         return None;
     }
-    out.push(',');
+    out.write_char(',').unwrap();
     quote(&mut out, content);
-    out.push(']');
-    Some(sha256(out.as_bytes()))
+    out.write_char(']').unwrap();
+    Some(out.finish())
 }
 
 /// Whether `sig` is a valid BIP-340 signature of the event ID `id` by
@@ -497,21 +501,21 @@ fn read_tag(parser: &mut Parser<'_>) -> json::Result<Tag> {
 }
 
 // Write the tags as a JSON array and say whether none was empty.
-fn write_tags<Tags>(out: &mut String, tags: Tags) -> bool
+fn write_tags<Tags>(out: &mut impl Write, tags: Tags) -> bool
 where
     Tags: IntoIterator,
     Tags::Item: IntoIterator,
     <Tags::Item as IntoIterator>::Item: AsRef<str>,
 {
-    out.push('[');
+    out.write_char('[').unwrap();
     let mut none_empty = true;
     for (i, tag) in tags.into_iter().enumerate() {
         if i != 0 {
-            out.push(',');
+            out.write_char(',').unwrap();
         }
         none_empty &= write_strings(out, tag);
     }
-    out.push(']');
+    out.write_char(']').unwrap();
     none_empty
 }
 

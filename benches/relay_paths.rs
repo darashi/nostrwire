@@ -140,6 +140,9 @@ fn main() {
     });
     event_paths("short", events[0].clone());
     let mut long = events[0].clone();
+    // Measure hashing a large body separately from framing and compression.
+    long.content = "a".repeat(1024 * 1024);
+    measure("event/id/1MiB", || black_box(&long).computed_id());
     long.content = "Long multilingual note. 日本語 🚀 ".repeat(200);
     event_paths("plain", long.clone());
     long.content = long.content.replace("🚀 ", "🚀\n");

@@ -91,8 +91,9 @@ fn message_allocation_limits() {
     assert_eq!(allocations(|| encoder.text(r#"["CLOSE","x"]"#)), 1);
     assert_eq!(allocations(|| encoder.ping(b"ping").unwrap()), 1);
 
-    // A note with short tags needs one JSON buffer, even with a long
-    // plain body. Framing adds just the output buffer.
+    // Computing the ID needs no allocation. A note with short tags needs
+    // one JSON buffer, even with a long plain body. Framing adds just the
+    // output buffer.
     let line = include_str!("data/events.jsonl").lines().next().unwrap();
     let ClientMessage::Event(mut event) = ClientMessage::parse(line).unwrap() else {
         panic!("expected an event");
@@ -104,6 +105,7 @@ fn message_allocation_limits() {
         let stored = event.to_json();
         let publish = ClientMessage::Event(event.clone());
         let reply = RelayMessage::event(id.clone(), event.clone());
+        assert_eq!(allocations(|| event.computed_id()), 0);
         assert_eq!(allocations(|| event.to_json()), 1);
         assert_eq!(allocations(|| ClientMessage::event_json(&stored)), 1);
         assert_eq!(allocations(|| RelayMessage::event_json(&id, &stored)), 1);

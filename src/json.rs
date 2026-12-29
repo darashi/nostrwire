@@ -111,7 +111,7 @@ fn is_special(byte: u8) -> bool {
 // Writes the text before the special byte at `i` and the byte's escape, and
 // returns where the next plain text starts. A byte that is not special stays
 // in the plain text.
-fn escape(out: &mut String, text: &str, start: usize, i: usize) -> usize {
+fn escape(out: &mut impl Write, text: &str, start: usize, i: usize) -> usize {
     let byte = text.as_bytes()[i];
     let letter = match byte {
         b'"' | b'\\' => byte,
@@ -123,21 +123,21 @@ fn escape(out: &mut String, text: &str, start: usize, i: usize) -> usize {
         0..=0x1f => b'u',
         _ => return start,
     };
-    out.push_str(&text[start..i]);
+    out.write_str(&text[start..i]).unwrap();
     if letter == b'u' {
         // NIP-01 says other characters are included verbatim. Escaping the
         // remaining control characters keeps the output valid JSON and
         // matches JSON serializers such as JSON.stringify.
         write!(out, "\\u{byte:04x}").unwrap();
     } else {
-        out.push('\\');
-        out.push(char::from(letter));
+        out.write_char('\\').unwrap();
+        out.write_char(char::from(letter)).unwrap();
     }
     i + 1
 }
 
-pub(crate) fn quote(out: &mut String, text: &str) {
-    out.push('"');
+pub(crate) fn quote(out: &mut impl Write, text: &str) {
+    out.write_char('"').unwrap();
     // Each special byte is ASCII, so the slices between them are UTF-8.
     let mut start = 0;
     let (blocks, rest) = text.as_bytes().as_chunks::<64>();
@@ -154,14 +154,14 @@ pub(crate) fn quote(out: &mut String, text: &str) {
             start = escape(out, text, start, offset + i);
         }
     }
-    out.push_str(&text[start..]);
-    out.push('"');
+    out.write_str(&text[start..]).unwrap();
+    out.write_char('"').unwrap();
 }
 
 // Escapes the special bytes of words that start at byte `offset` of the text,
 // and returns where the next plain text starts.
 fn escape_words(
-    out: &mut String,
+    out: &mut impl Write,
     text: &str,
     mut start: usize,
     offset: usize,

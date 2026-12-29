@@ -5,8 +5,8 @@ mod schnorr;
 
 use core::fmt::Write;
 
-pub(crate) use hash::sha1;
 pub use hash::sha256;
+pub(crate) use hash::{Sha256, sha1};
 pub(crate) use schnorr::verify;
 
 pub(crate) struct Hex<'a, const N: usize>(pub(crate) &'a [u8; N]);
